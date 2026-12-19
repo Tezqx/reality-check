@@ -17,7 +17,9 @@ import argparse
 import json
 import math
 import time
+import ssl
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import mujoco
@@ -30,7 +32,10 @@ APPROACH = 0.12       # m above pick/place points
 HOME_Z = 0.30
 MONITOR_S = 0.2       # re-check period during motion
 IDLE_CHECK_S = 0.5
-PARK = {"box1": (1.40, 0.25), "hand": (1.40, -0.20)}  # off-table parking (outside the work zone)
+# Cell geometry (table frame, mm). Replaced at start-up by the backend's /api/config, so a camera on a
+# 1550x800 table and the simulator use the same table.
+GEO = {"table_w": 1200.0, "table_h": 700.0, "base_x": 0.0, "base_y": 350.0}
+PARK = {"box1": (1.40, 0.25), "hand": (1.40, -0.20), "part": (1.40, 0.0), "tray": (1.40, -0.1)}  # off-table
 
 XML = """
 <mujoco model="reality_check_cell">
@@ -118,19 +123,63 @@ COLORS = {"GO": (0.18, 0.75, 0.44, 1), "FIX": (0.94, 0.63, 0.13, 1), "STOP": (0.
 
 # ---------------------------------------------------------------- frames
 def to_table(p):
-    return {"x": round(p[0] * 1000, 1), "y": round(p[1] * 1000 + 350, 1)}
+    return {"x": round(p[0] * 1000 + GEO["base_x"], 1), "y": round(p[1] * 1000 + GEO["base_y"], 1)}
 
 
 def to_world(tx, ty, tz=0.0):
-    return np.array([tx / 1000.0, (ty - 350.0) / 1000.0, tz / 1000.0])
+    return np.array([(tx - GEO["base_x"]) / 1000.0, (ty - GEO["base_y"]) / 1000.0, tz / 1000.0])
 
 
 # ---------------------------------------------------------------- backend
+def _ctx():
+    """The phone server (https://127.0.0.1:8443) uses a self-signed certificate made for this laptop."""
+    if BACKEND.startswith("https://127.0.0.1") or BACKEND.startswith("https://localhost"):
+        c = ssl.create_default_context()
+        c.check_hostname, c.verify_mode = False, ssl.CERT_NONE
+        return c
+    return None
+
+
+def get(path):
+    try:
+        with urllib.request.urlopen(BACKEND + path, timeout=1.0, context=_ctx()) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def load_geometry():
+    cfg = get("/api/config")
+    if cfg:
+        for k in GEO:
+            GEO[k] = float(cfg[k])
+    w, h = GEO["table_w"] / 1000, GEO["table_h"] / 1000
+    off = (w - GEO["base_x"] / 1000) + 0.25                    # parking strip beyond the far table edge
+    PARK.update({"box1": (off, 0.25), "hand": (off, -0.20), "part": (off, 0.05), "tray": (off, -0.05)})
+
+
+def build_xml():
+    """Table geom sized to the backend's table; robot base stays at the world origin."""
+    w, h = GEO["table_w"] / 1000, GEO["table_h"] / 1000
+    cx, cy = w / 2 - GEO["base_x"] / 1000, h / 2 - GEO["base_y"] / 1000
+    px = PARK["box1"][0]
+    x = XML.replace('<geom name="table" type="box" pos="0.6 0 -0.02" size="0.6 0.35 0.02"',
+                    f'<geom name="table" type="box" pos="{cx} {cy} -0.02" size="{w / 2} {h / 2} 0.02"')
+    x = x.replace('<geom name="table_leg" type="box" pos="0.6 0 -0.39" size="0.5 0.28 0.35"',
+                  f'<geom name="table_leg" type="box" pos="{cx} {cy} -0.39" size="{w / 2 - 0.1} {h / 2 - 0.07} 0.35"')
+    x = x.replace('<geom name="staging" type="box" pos="1.40 0 -0.02"', f'<geom name="staging" type="box" pos="{px} 0 -0.02"')
+    for n, (bx, by) in PARK.items():                       # objects start in the parking strip
+        if n in ("box1", "hand"):
+            x = x.replace({"box1": 'name="box1" mocap="true" pos="1.40 0.25', "hand": 'name="hand" mocap="true" pos="1.40 -0.20'}[n],
+                          f'name="{n}" mocap="true" pos="{bx} {by}')
+    return x
+
+
 def post(path, body):
     req = urllib.request.Request(BACKEND + path, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=1.0) as r:
+        with urllib.request.urlopen(req, timeout=1.0, context=_ctx()) as r:
             return json.loads(r.read())
     except Exception as e:  # backend down -> treat as STOP (fail safe)
         return {"decision": "STOP", "headline": f"STOP — backend not reachable ({e})", "corrected_plan": None}
@@ -138,7 +187,8 @@ def post(path, body):
 
 class Cell:
     def __init__(self):
-        self.m = mujoco.MjModel.from_xml_string(XML)
+        self.m = mujoco.MjModel.from_xml_string(build_xml())
+        self.hidden = {"box1", "hand"}   # parked off the table: not reported to the backend
         self.d = mujoco.MjData(self.m)
         self.tcp = self.m.site("tcp").id
         self.lamp = self.m.geom("lamp").id
@@ -156,10 +206,12 @@ class Cell:
     # ------------------------------------------------------------ perception (the "camera")
     def scene(self, frozen=None):
         mp = self.d.mocap_pos
-        objs = frozen or {n: {**to_table(mp[self.mocap[n]]), "confidence": 1.0} for n in ("part", "tray")}
+        objs = frozen or {n: {**to_table(mp[self.mocap[n]]), "confidence": 1.0} for n in ("part", "tray")
+                          if n not in self.hidden or (n == "part" and self.held)}
         b = mp[self.mocap["box1"]]
-        obstacles = [{"id": "box1", **to_table(b), "w": self.box_half[0] * 2000, "h": self.box_half[1] * 2000}]
-        hands = [{**to_table(mp[self.mocap["hand"]]), "confidence": 1.0}]
+        obstacles = [] if "box1" in self.hidden else \
+            [{"id": "box1", **to_table(b), "w": self.box_half[0] * 2000, "h": self.box_half[1] * 2000}]
+        hands = [] if "hand" in self.hidden else [{**to_table(mp[self.mocap["hand"]]), "confidence": 1.0}]
         return {"objects": objs, "obstacles": obstacles, "hands": hands, "source": "mujoco"}
 
     def check(self, phase, frozen=None, plan=None):
@@ -209,11 +261,13 @@ class Cell:
 
     def place(self, name, tx, ty):
         p = self.d.mocap_pos[self.mocap[name]]
-        p[0], p[1] = tx / 1000.0, (ty - 350.0) / 1000.0
+        p[0], p[1] = to_world(tx, ty)[:2]
+        self.hidden.discard(name)
 
     def park(self, name):
         p = self.d.mocap_pos[self.mocap[name]]
         p[0], p[1] = PARK[name]
+        self.hidden.add(name)
 
 
 # ---------------------------------------------------------------- robot program (generator, one yield per frame)
@@ -225,6 +279,7 @@ class Runner:
         self.cycles = 0
         self.cycle_started = 0.0
         self.plan = None
+        self.follow = False
 
     def move(self, target, dt):
         while True:
@@ -269,8 +324,56 @@ class Runner:
         self.cycles += 1
         print(f"[{self.c.d.time:6.1f}s] cycle {self.cycles} done")
         yield from self.wait(1.0, dt)
-        self.c.d.mocap_pos[self.c.mocap["part"]] = self.c.part_start  # a new part arrives
+        if not self.follow:                     # twin mode: the camera says where the next part is
+            self.c.d.mocap_pos[self.c.mocap["part"]] = self.c.part_start  # a new part arrives
         yield from self.wait(0.5, dt)
+
+
+# ---------------------------------------------------------------- digital twin: mirror the real table
+class CameraFollower:
+    """Every FOLLOW_S, read what the real camera sees (GET /api/camera/scene) and put the simulated part,
+    tray, box and hand in the same places. The simulated robot then checks and acts exactly as it would
+    on the real table. No camera data for STALE_S -> everything is taken off the table -> STOP."""
+    FOLLOW_S, STALE_S = 0.2, 1.5
+
+    def __init__(self, cell: Cell, run: "Runner"):
+        self.c, self.run = cell, run
+        self.next, self.status = 0.0, "waiting for camera"
+
+    def tick(self, t):
+        if t < self.next:
+            return
+        self.next = t + self.FOLLOW_S
+        st = get("/api/camera/scene") or {}
+        sc = st.get("scene") or {}
+        age = (datetime.now() - datetime.fromisoformat(st["time"])).total_seconds() if st.get("time") else 1e9
+        if age > self.STALE_S:
+            sc = {}
+            self.status = "camera: no data" if not st else f"camera: last frame {age:.0f}s ago"
+        else:
+            self.status = (f"camera: {len(sc.get('objects', {}))} objects, {len(sc.get('obstacles', []))} obstacles, "
+                           f"{len(sc.get('hands', []))} hands")
+        objs = sc.get("objects", {})
+        c = self.c
+        if "tray" in objs:
+            c.place("tray", objs["tray"]["x"], objs["tray"]["y"])
+        else:
+            c.park("tray")
+        if not self.run.running and not c.held:          # the part only moves while the robot is not holding it
+            if "part" in objs:
+                c.place("part", objs["part"]["x"], objs["part"]["y"])
+            else:
+                c.park("part")
+        obs = sc.get("obstacles") or []
+        if obs:
+            c.place("box1", obs[0]["x"], obs[0]["y"])
+        else:
+            c.park("box1")
+        hands = sc.get("hands") or []
+        if hands:
+            c.place("hand", hands[0]["x"], hands[0]["y"])
+        else:
+            c.park("hand")
 
 
 # ---------------------------------------------------------------- scripted demo (the 2.5-min pitch script)
@@ -306,15 +409,28 @@ def demo_script(cell: Cell, run: Runner):
 
 # ---------------------------------------------------------------- main loop
 def main():
+    global BACKEND
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="run the scripted demo timeline")
     ap.add_argument("--headless", action="store_true", help="no window (for tests / CI)")
     ap.add_argument("--snapshots", type=str, default="", help="folder for PNG snapshots at key moments")
     ap.add_argument("--max-time", type=float, default=0, help="stop after this many sim seconds")
+    ap.add_argument("--backend", default=BACKEND, help="e.g. https://127.0.0.1:8443 for the phone camera server")
+    ap.add_argument("--follow-camera", action="store_true",
+                    help="digital twin: put part/tray/box/hand where the real camera sees them")
     a = ap.parse_args()
+    BACKEND = a.backend.rstrip("/")
+    load_geometry()
+    print(f"backend {BACKEND}; table {GEO['table_w']:.0f}x{GEO['table_h']:.0f} mm, robot base at "
+          f"({GEO['base_x']:.0f}, {GEO['base_y']:.0f})")
 
     cell, dt = Cell(), 1 / 60
     run = Runner(cell)
+    follower = None
+    if a.follow_camera:
+        follower, run.follow = CameraFollower(cell, run), True
+        cell.park("part")
+        cell.park("tray")
     prog = None
     script = demo_script(cell, run) if a.demo else None
     next_check = 0.0
@@ -332,6 +448,7 @@ def main():
         cam = mujoco.MjvCamera()
         cam.lookat[:] = [0.5, -0.05, 0.1]
         cam.distance, cam.azimuth, cam.elevation = 2.1, 135, -32
+        mujoco.mj_forward(cell.m, cell.d)        # moved mocap bodies (camera twin) need their poses updated
         renderer.update_scene(cell.d, camera=cam)
         img = renderer.render()
         try:
@@ -344,7 +461,7 @@ def main():
         nonlocal prog, next_check
         t = cell.d.time
         frozen = None
-        if run.running and cell.result and cell.result.get("corrected_plan") is not None:
+        if run.running:                 # objects as they were when the cycle started (the part may be in the gripper)
             frozen = run_frozen[0]
         if t >= next_check:
             if run.running:
@@ -363,6 +480,8 @@ def main():
                 next(prog)
             except StopIteration:
                 prog = None
+        if follower is not None:
+            follower.tick(t)
         if script is not None:
             if next(script) == "done":
                 return False
@@ -379,6 +498,8 @@ def main():
 
     if a.headless:
         while tick():
+            if follower is not None:            # the camera lives in real time: do not run ahead of it
+                time.sleep(dt)
             if a.max_time and cell.d.time > a.max_time:
                 break
     else:
@@ -394,7 +515,8 @@ def main():
                 if hasattr(v, "set_texts"):
                     try:
                         v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                                     "REALITY CHECK", f"{cell.decision or '...'}  {cell.headline[:90]}"))
+                                     "REALITY CHECK", f"{cell.decision or '...'}  {cell.headline[:90]}"
+                                     + (f"\n{follower.status}" if follower else "")))
                     except Exception:
                         pass
                 v.sync()

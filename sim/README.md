@@ -62,3 +62,14 @@ If the iisy variant has a different reach, start the backend with
 `$env:RC_REACH_MAX_MM=760`, for example.
 
 Offline check without Sim: `python sim/test_bridge_offline.py` (the backend must be running).
+
+
+## Digital twin: the simulator follows the real camera
+The phone (or webcam) films the real table. The simulator places the part, tray, box and hand where the camera sees them, and the simulated robot checks and acts on that.
+```
+python -m uvicorn app:app --app-dir backend --host 0.0.0.0 --port 8443 --ssl-keyfile backend/certs/key.pem --ssl-certfile backend/certs/cert.pem   # with RC_TABLE_W/RC_TABLE_H set for your table
+python sim/mujoco_cell.py --follow-camera --backend https://127.0.0.1:8443
+```
+- The table size and robot base come from the backend's `/api/config`.
+- No camera frame for 1.5 s: everything is taken off the table and the robot stops.
+- A new obstacle or hand during a motion stops the robot. It continues when the path is clear again.
