@@ -241,6 +241,9 @@ async def camera_frame(request: Request, mode: str = "tape", colours: bool = Fal
                         (0, 230, 255), 2)
     ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
     _CAM["overlay"], _CAM["overlay_t"] = jpg.tobytes(), time.time()
+    _CAM["calibrated"] = vf.calibrated
+    _CAM["hint"] = (out["headline"] if out else hint or ("Table lost - point the camera back at the table"
+                    if getattr(v, "locked", None) is not None else "Looking for the 4 tape crosses"))
     return {"calibrated": vf.calibrated, "corners_seen": vf.corners_seen, "hands": v.hand_status,
             "decision": out["decision"] if out else None, "headline": out["headline"] if out else hint or
             ("Table lost - point the camera back at the table" if getattr(v, "locked", None) is not None
@@ -377,7 +380,10 @@ def sim_frame_get():
 def live_status():
     now = time.time()
     age = lambda k: round(now - _CAM[k], 1) if _CAM.get(k) else None
-    return {"camera_age_s": age("overlay_t"), "sim_age_s": age("sim_frame_t")}
+    v = _VISION.get("tape")
+    return {"camera_age_s": age("overlay_t"), "sim_age_s": age("sim_frame_t"),
+            "calibrated": bool(_CAM.get("calibrated")), "auto": bool(v is not None and v.empty is not None),
+            "camera_says": _CAM.get("hint", "")}
 
 
 @app.get("/phone")

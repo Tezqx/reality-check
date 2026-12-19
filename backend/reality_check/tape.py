@@ -329,8 +329,15 @@ class TapeVision(TableVision):
                 score = sum(cands[i][0] for i in tri) - 2 * cosang + (1 if near else 0)
                 best.append((score, quad))
         best.sort(key=lambda s: -s[0])
-        if best and (len(best) == 1 or best[0][0] - best[1][0] > 1.0):
+        if not best:
+            return None
+        if len(best) == 1 or best[0][0] - best[1][0] > 1.0:
             return best[0][1]
+
+        def same(p, q):                    # the same 4 corners (in any order), up to a few pixels
+            return max(np.linalg.norm(q - x, axis=1).min() for x in p) < 0.04 * min(h, w)
+        if all(same(best[0][1], b[1]) for b in best[1:3]):
+            return best[0][1]              # all 4 crosses seen: every 3 of them agree on the table -> sure
         return None
 
     AUTO_S = 1.0           # how often to look for the tape crosses while the table is not found

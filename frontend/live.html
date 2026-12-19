@@ -36,6 +36,13 @@
   .chip { font-size:12px; padding:2px 8px; border-radius:20px; border:1px solid var(--line); color:var(--muted); }
   .chip.FIX { color:var(--fix); border-color:var(--fix); } .chip.STOP { color:var(--stop); border-color:var(--stop); }
   .log { grid-column: 1 / -1; }
+  .setup { grid-column: 1 / -1; display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+  .setup button { background:#252a31; color:var(--txt); border:1px solid #3a414b; border-radius:8px;
+                  padding:9px 14px; font:inherit; font-weight:600; cursor:pointer; }
+  .setup button:hover { border-color:#6aa9ff; }
+  .setup button.done { background:rgba(47,191,113,.15); border-color:var(--go); color:var(--go); }
+  .setup button:disabled { opacity:.45; cursor:default; }
+  .setup .msg { color:var(--muted); font-size:13px; flex:1; min-width:200px; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   td { padding:4px 6px; border-top:1px solid var(--line); vertical-align:top; }
   td.t { color:var(--muted); white-space:nowrap; width:1%; }
@@ -53,6 +60,12 @@
   <span class="sub"><span class="dot" id="simDot"></span>3D robot</span>
 </header>
 <main>
+  <div class="card setup">
+    <button id="cornersBtn">1. Find table corners</button>
+    <button id="emptyBtn">2. Table is empty</button>
+    <button id="resetBtn" title="forget the empty-table photo">Reset</button>
+    <span class="msg" id="setupMsg">&hellip;</span>
+  </div>
   <div class="card">
     <h2>1 &middot; What the camera sees</h2>
     <div class="view"><img id="cam" alt="camera"><div class="empty" id="camEmpty">
@@ -89,7 +102,40 @@ function showImg(img, empty, url, fresh) {
   n.src = url + "?t=" + Date.now();
 }
 
-let busy = false;
+let busy = false, flash = 0;
+function say(t) { $("setupMsg").textContent = t; clearTimeout(flash); flash = setTimeout(() => flash = 0, 3000); }
+async function post(url, method = "POST") {
+  const r = await fetch(url, { method }); const j = await r.json().catch(() => ({}));
+  return [r.ok, j];
+}
+$("cornersBtn").onclick = async () => {
+  say("Looking for the 4 tape crosses...");
+  await post("/api/camera/corners/reset");
+  const [ok, j] = await post("/api/camera/auto_corners");
+  if (ok && !j.locked) tapping = j.found || 0;
+  say(!ok ? (j.detail || "failed") : j.locked ? "Table found" :
+      `Found ${j.found} of 4 crosses - click the other ${4 - (j.found || 0)} on the camera picture`);
+};
+let tapping = -1;          // >= 0: clicks on the camera picture mark tape crosses
+$("cam").style.cursor = "crosshair";
+$("cam").addEventListener("click", async (e) => {
+  if (tapping < 0) return;
+  const img = $("cam"), r = img.getBoundingClientRect();
+  const k = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);      // object-fit: contain
+  const ox = (r.width - img.naturalWidth * k) / 2, oy = (r.height - img.naturalHeight * k) / 2;
+  const x = Math.round((e.clientX - r.left - ox) / k), y = Math.round((e.clientY - r.top - oy) / k);
+  if (x < 0 || y < 0 || x > img.naturalWidth || y > img.naturalHeight) return;
+  const res = await fetch("/api/camera/corner_tap", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ x, y }) });
+  const j = await res.json();
+  if (j.locked) { tapping = -1; say("Table locked"); }
+  else { tapping = j.taps; say(`Cross ${j.taps} of 4 marked - click the next one`); }
+});
+$("emptyBtn").onclick = async () => {
+  const [ok, j] = await post("/api/camera/empty");
+  say(ok ? "Empty table remembered - now put the things on the table" : (j.detail || "failed"));
+};
+$("resetBtn").onclick = async () => { await post("/api/camera/empty", "DELETE"); say("Empty-table photo forgotten"); };
 async function tick() {
   if (busy) return; busy = true;
   try {
@@ -97,6 +143,13 @@ async function tick() {
     const camOk = st.camera_age_s !== null && st.camera_age_s !== undefined && st.camera_age_s < 5;
     const simOk = st.sim_age_s !== null && st.sim_age_s !== undefined && st.sim_age_s < 3;
     $("camDot").classList.toggle("on", camOk); $("simDot").classList.toggle("on", simOk);
+    $("cornersBtn").classList.toggle("done", !!st.calibrated);
+    $("emptyBtn").classList.toggle("done", !!st.auto);
+    $("emptyBtn").disabled = !st.calibrated;
+    if (!flash) $("setupMsg").textContent = !camOk ? "No camera: start the phone page (Live camera)"
+      : !st.calibrated ? "Camera: " + (st.camera_says || "looking for the table")
+      : !st.auto ? "Table found. Clear the table, then press 2"
+      : "AUTO: put things on the table - part on \"plan: part\", tray on \"plan: tray\"";
     showImg($("cam"), $("camEmpty"), "/api/camera/overlay.jpg", st.camera_age_s != null);
     showImg($("sim"), $("simEmpty"), "/api/sim/frame.jpg", simOk);
 
