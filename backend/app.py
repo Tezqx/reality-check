@@ -203,6 +203,7 @@ def camera_state():
 CAM_DIR = ROOT.parent / "camera"
 HAND_MODEL = CAM_DIR / "hand_landmarker.task"
 EMPTY_FILE = CAM_DIR / "empty_table_top.npy"
+EMPTY_PX_FILE = CAM_DIR / "empty_table_corners_px.npy"
 _VISION: dict = {}
 _CAM = {"frame": None, "key": None}
 _cam_lock = threading.Lock()
@@ -217,6 +218,7 @@ def _vision(mode: str):
             if EMPTY_FILE.exists():     # the empty-table photo survives a server restart
                 try:
                     v.empty = np.load(EMPTY_FILE)
+                    v.empty_px = np.load(EMPTY_PX_FILE) if EMPTY_PX_FILE.exists() else None
                 except Exception:
                     v.empty = None
             _VISION[mode] = v
@@ -244,6 +246,8 @@ async def camera_frame(request: Request, mode: str = "tape", colours: bool = Fal
         auto = mode == "tape" and not colours
         if vf.calibrated and auto and v.empty is None:
             hint = "Table found. Clear the table and press 2. Table is empty"
+        elif vf.calibrated and auto and getattr(v, "stale", False):
+            hint = "The phone moved since the empty-table photo. Clear the table and press 2 again"
         elif vf.calibrated and auto and not STATE.get("learned"):
             hint = _learn_step(v, vf)
         elif vf.calibrated:
@@ -418,6 +422,7 @@ def camera_empty():
             raise HTTPException(400, "find the table corners first")
         v.set_empty(_CAM["frame"])
         np.save(EMPTY_FILE, v.empty)
+        np.save(EMPTY_PX_FILE, v.empty_px)
         STATE["learned"] = False
         _CAM["key"] = None
     return {"ok": True}
@@ -469,6 +474,7 @@ def camera_empty_clear():
     with _cam_lock:
         _vision("tape").clear_empty()
         EMPTY_FILE.unlink(missing_ok=True)
+        EMPTY_PX_FILE.unlink(missing_ok=True)
     return {"ok": True}
 
 

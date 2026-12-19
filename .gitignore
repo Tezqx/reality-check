@@ -21,3 +21,5 @@ camera/phone_page_demo.jpg
 camera/shake_test.jpg
 # empty-table photo of the user's home (top view)
 camera/empty_table_top.npy
+# where the phone looked from for that photo
+camera/empty_table_corners_px.npy

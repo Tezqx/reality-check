@@ -201,3 +201,29 @@ def test_plan_follows_a_thing_that_came_to_rest():
         assert server.STATE["plan"].objects["part"].x == 440             # 3 mm: inside GO, plan unchanged
     finally:
         server.STATE["plan"], server.STATE["learned"] = saved
+
+
+def test_glare_on_a_plastic_cover_is_not_a_thing():
+    """A soft white reflection appears (lamp on a plastic cover): no thing. A coloured part is still found."""
+    v, cloth = _ready()
+    f = render(CORNERS + cloth + [("blue", 400, 200, 50, 50, 0)], seed=41).astype(np.float32)
+    yy, xx = np.mgrid[0:f.shape[0], 0:f.shape[1]]
+    glow = np.exp(-(((xx - 850) / 160.0) ** 2 + ((yy - 470) / 110.0) ** 2))[..., None] * 0.75
+    f = (f * (1 - glow) + 250 * glow).clip(0, 255).astype(np.uint8)
+    sc = _run(v, f, 1.0).scene
+    assert sc.obstacles == [], sc.obstacles
+    assert "part" in sc.objects
+
+
+def test_phone_moved_since_the_empty_photo_asks_for_a_new_one():
+    v, cloth = _ready()
+    assert not v.empty_is_stale((720, 1280))
+    c = IMG_PTS.mean(axis=0)
+    moved = (c + (IMG_PTS - c) * 0.78).astype(np.float32)          # phone lifted higher: table looks smaller
+    f = render(CORNERS + cloth, seed=41, img_pts=moved)
+    M = cv2.getPerspectiveTransform(TABLE_PTS, moved)
+    v.locked = None
+    v.lock_corners(f, [cv2.perspectiveTransform(np.float32([[[x, y]]]), M)[0, 0] for x, y in v.tape.corners])
+    vf = v.process(f, 5.0, EXPECTED)
+    assert v.stale and vf.scene.obstacles == [] and vf.scene.objects == {}
+    assert v.set_empty(f) and not v.empty_is_stale(f.shape)

@@ -164,7 +164,9 @@ class TapeVision(TableVision):
         self.tape = tape or TapeLayout()
         self.locked = None        # 4 corner pixels set by tapping (busy tablecloths: no auto search)
         self.empty = None         # top view of the empty table -> automatic mode
+        self.empty_px = None      # table corners (pixels) when that photo was taken
         self.last_things = []
+        self.stale = False
         self.ident = {}           # name -> (x, y, t last seen, area mm2): who is who on the table
         self.last_t = 0.0
         # Real phone (app): corners ONLY from the 4 tape crosses (auto search every AUTO_S, or taps); colour
@@ -394,6 +396,9 @@ class TapeVision(TableVision):
             if self._inside((x, y), margin=80):            # a hand over the table (or reaching in at the edge)
                 self._see(("hand", f"mp{k}"), float(x), float(y), t, score)
                 k += 1
+        self.stale = self.empty_is_stale(frame.shape)
+        if self.empty is not None and self.stale:       # photo from another phone position: do not guess
+            return VisionFrame(self._build_scene(t), True, len(cb), dets, hands_px, self.H)
         if self.empty is not None:                    # automatic mode: what changed since the empty table
             self._auto_scene(frame, t, expected or {}, hands_mm, dets)
             return VisionFrame(self._build_scene(t), True, len(cb), dets, hands_px, self.H)
@@ -435,6 +440,7 @@ class TapeVision(TableVision):
     EDGE_MM = 35           # ignore a strip along the table edge (corner tape, edge misalignment)
     MIN_MM2 = 500          # smaller changes are noise (a 22x22 mm thing is still found)
     D_AB, D_L = 16.0, 42.0  # colour change / brightness change that counts as "something is here"
+    GLARE_CHROMA = 10      # LAB: below this a colour counts as white/grey
     MOVE_MM = 250           # a followed thing can move this far between two frames (pushed by hand)
 
     def _table_size(self):
@@ -449,11 +455,27 @@ class TapeVision(TableVision):
         lab = cv2.cvtColor(cv2.GaussianBlur(top, (9, 9), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
         return lab
 
+    STALE_MOVE = 0.08      # phone moved by more than this share of the picture since the empty photo
+
+    def _corners_px(self):
+        return _apply(np.linalg.inv(self.H), np.array(self.tape.corners, dtype=np.float64))
+
+    def empty_is_stale(self, frame_shape) -> bool:
+        """Reflections on a plastic cover, wrinkles and shadows look different from another phone position:
+        an empty-table photo from elsewhere would show 'things' that are not there."""
+        if self.empty is None or self.H is None:
+            return False
+        if self.empty_px is None:
+            return True
+        diag = math.hypot(frame_shape[0], frame_shape[1])
+        return float(np.linalg.norm(self._corners_px() - self.empty_px, axis=1).max()) > self.STALE_MOVE * diag
+
     def set_empty(self, frame) -> bool:
         """Remember the empty table (needs the table corners first)."""
         if self.H is None:
             return False
         self.empty = self._top(frame)
+        self.empty_px = self._corners_px()           # where the phone was looking from
         self.tracks = {k: v for k, v in self.tracks.items() if k[0] == "hand"}
         self.ident = {}
         self._ob_ids = 0
@@ -470,7 +492,15 @@ class TapeVision(TableVision):
         d = cur - self.empty
         d -= np.median(d.reshape(-1, 3), axis=0)          # phone auto-exposure / white balance drift
         dab = np.hypot(d[..., 1], d[..., 2])
-        mask = ((dab > self.D_AB) | (np.abs(d[..., 0]) > self.D_L)).astype(np.uint8)
+        mask = (dab > self.D_AB) | (np.abs(d[..., 0]) > self.D_L)
+        # glare on a plastic cover / shiny table: the colour only moves TOWARD WHITE (brighter, less colourful,
+        # same hue) -> a reflection, not a thing. Coloured or darker things still count.
+        ab_e, ab_c = self.empty[..., 1:] - 128, cur[..., 1:] - 128
+        ce, cc = np.hypot(ab_e[..., 0], ab_e[..., 1]), np.hypot(ab_c[..., 0], ab_c[..., 1])
+        same_hue = (ab_e * ab_c).sum(axis=-1) > 0.8 * ce * cc
+        whiter = (cur[..., 0] > self.empty[..., 0] + 8) & (cc <= ce + 3) & ((cc < self.GLARE_CHROMA) | same_hue)
+        mask &= ~whiter
+        mask = mask.astype(np.uint8)
         e = int(self.EDGE_MM * self.TOP_S)
         mask[:e, :], mask[-e:, :], mask[:, :e], mask[:, -e:] = 0, 0, 0, 0
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
