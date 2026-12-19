@@ -282,6 +282,7 @@ class Runner:
         self.follow = False
 
     def move(self, target, dt):
+        best, stalled = 1e9, 0.0
         while True:
             if not self.paused:
                 p = self.c.tcp_pos()
@@ -289,6 +290,16 @@ class Runner:
                 dist = np.linalg.norm(delta)
                 if dist < 1e-3:
                     return
+                # the simplified arm cannot always reach a point exactly (edge of its reach): when it stops getting
+                # closer for 0.6 s, it goes on from where it is instead of freezing mid-cycle
+                if dist < best - 5e-4:
+                    best, stalled = dist, 0.0
+                else:
+                    stalled += dt
+                    if stalled > 0.6:
+                        if dist > 0.02:
+                            print(f"[{self.c.d.time:6.1f}s] sim arm stops {dist * 1000:.0f} mm short of the target")
+                        return
                 step = min(dist, SPEED * dt)
                 self.c.ik(p + delta / dist * step)
             yield
