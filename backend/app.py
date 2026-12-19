@@ -487,6 +487,57 @@ def corners_reset():
     return {"ok": True}
 
 
+# ---- one-click demo: the server runs the 3D twin itself; the phone gets a QR code -------------------
+ROOT = Path(__file__).resolve().parent.parent
+_SIM = {"proc": None}
+
+
+def start_sim(port: int = 8001) -> bool:
+    """Start the MuJoCo twin (headless, streaming its picture to /live) unless it is already running."""
+    import subprocess
+    import sys as _sys
+    p = _SIM["proc"]
+    if p is not None and p.poll() is None:
+        return False
+    log = (ROOT / "backend" / "logs")
+    log.mkdir(exist_ok=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    _SIM["proc"] = subprocess.Popen(
+        [_sys.executable, str(ROOT / "sim" / "mujoco_cell.py"), "--follow-camera", "--headless", "--stream",
+         "--backend", f"http://127.0.0.1:{port}"],
+        cwd=str(ROOT), stdout=open(log / "sim.log", "w", encoding="utf-8"), stderr=subprocess.STDOUT,
+        creationflags=flags)
+    return True
+
+
+def stop_sim():
+    p = _SIM["proc"]
+    if p is not None and p.poll() is None:
+        p.terminate()
+
+
+@app.post("/api/sim/start")
+def sim_start():
+    return {"started": start_sim(), "running": True}
+
+
+def _lan_ip() -> str:
+    import socket
+    s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s_.connect(("10.255.255.255", 1))          # no packet is sent: only picks the Wi-Fi interface
+        return s_.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s_.close()
+
+
+@app.get("/api/phone_url")
+def phone_url():
+    return {"url": f"https://{_lan_ip()}:8443/phone?live=1"}
+
+
 @app.get("/live")
 def live_page():
     return FileResponse(Path(__file__).resolve().parent.parent / "frontend" / "live.html")
@@ -528,7 +579,9 @@ def live_status():
     now = time.time()
     age = lambda k: round(now - _CAM[k], 1) if _CAM.get(k) else None
     v = _VISION.get("tape")
+    p = _SIM["proc"]
     return {"camera_age_s": age("overlay_t"), "sim_age_s": age("sim_frame_t"),
+            "sim_process": None if p is None else ("running" if p.poll() is None else f"stopped ({p.returncode})"),
             "calibrated": bool(_CAM.get("calibrated")), "auto": bool(v is not None and v.empty is not None),
             "camera_says": _CAM.get("hint", "")}
 

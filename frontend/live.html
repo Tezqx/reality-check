@@ -49,6 +49,8 @@
   td.d { font-weight:700; width:1%; }
   .steps { color:var(--muted); font-size:13px; margin:0; padding-left:18px; }
   a { color:#6aa9ff; }
+  .empty .big { font-size: 1.25em; user-select: all; }
+  .empty button { margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -70,13 +72,13 @@
   <div class="card">
     <h2>1 &middot; What the camera sees</h2>
     <div class="view"><img id="cam" alt="camera"><div class="empty" id="camEmpty">
-      No camera frames yet.<br>On the phone open <b id="phoneUrl">https://&lt;laptop-ip&gt;:8443/phone</b>,<br>
-      press <b>Live camera</b> or <b>Upload photo</b>.</div></div>
+      No camera frames yet.<br>On the phone (same Wi-Fi) open<br><b id="phoneUrl" class="big">https://&lt;laptop-ip&gt;:8443/phone</b><br>
+      the stream starts by itself. Bookmark it on the phone once.</div></div>
   </div>
   <div class="card">
     <h2>2 &middot; What the robot does (3D simulation)</h2>
     <div class="view"><img id="sim" alt="simulation"><div class="empty" id="simEmpty">
-      Simulator not running.<br><code>python sim/mujoco_cell.py --follow-camera --headless --stream --backend http://127.0.0.1:8001</code></div></div>
+      3D robot not running.<br><button id="simBtn">Start 3D robot</button></div></div>
   </div>
   <div class="card decision">
     <div class="badge" id="badge">&mdash;</div>
@@ -181,7 +183,12 @@ async function loadLog() {
     return `<tr><td class="t">${esc(t.slice(0, 8))}</td><td class="d" style="color:${col}">${esc(r.decision)}</td><td>${esc(r.headline)}</td></tr>`;
   }).join("");
 }
-$("phoneUrl").textContent = "https://" + (location.hostname === "127.0.0.1" || location.hostname === "localhost" ? "<laptop-ip>" : location.hostname) + ":8443/phone";
+fetch("/api/phone_url").then(r => r.json()).then(j => { $("phoneUrl").textContent = j.url; }).catch(() => {});
+$("simBtn").onclick = async () => {
+  $("simBtn").disabled = true; $("simBtn").textContent = "Starting...";
+  await fetch("/api/sim/start", { method: "POST" }).catch(() => {});
+  setTimeout(() => { $("simBtn").disabled = false; $("simBtn").textContent = "Start 3D robot"; }, 8000);
+};
 tick(); loadLog();
 setInterval(tick, 250);
 setInterval(loadLog, 1500);

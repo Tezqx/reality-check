@@ -220,6 +220,8 @@ $("mode").onchange = () => {
 // manual colour teaching is only a fallback: open it with ?colours
 if (location.search.includes("colours")) $("colorBar").style.display = "flex";
 $("start").onclick = start;
+// opened from the QR code on the laptop (?live=1): start streaming right away, no button
+if (new URLSearchParams(location.search).get("live") === "1") start();
 </script>
 </body>
 </html>

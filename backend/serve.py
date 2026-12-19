@@ -14,6 +14,7 @@ import uvicorn
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import app as server  # noqa: E402
 from app import app  # noqa: E402
 
 
@@ -25,10 +26,16 @@ async def main():
                                                      ssl_certfile=str(cert), ssl_keyfile=str(key))))
     else:
         print("no certificate: phone camera page disabled (run python backend/make_cert.py)")
-    print("laptop  http://127.0.0.1:8001/   (dashboard)")
+    print("laptop  http://127.0.0.1:8001/live   (dashboard)")
     if len(servers) > 1:
         print("phone   https://<this laptop's Wi-Fi IP>:8443/phone")
-    await asyncio.gather(*(s.serve() for s in servers))
+    if "--no-sim" not in sys.argv:
+        server.start_sim(8001)
+        print("3D robot (MuJoCo twin) started; its picture is on the dashboard")
+    try:
+        await asyncio.gather(*(s.serve() for s in servers))
+    finally:
+        server.stop_sim()
 
 
 if __name__ == "__main__":
