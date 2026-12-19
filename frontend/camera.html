@@ -59,6 +59,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+const COLOURS = location.search.includes("colours") ? "&colours=1" : "";   // manual colour mode (fallback)
 const v = $("v"), c = $("c"), out = $("out");
 let running = false, teach = null, frames = 0, t0 = performance.now(), lastW = 0, lastH = 0;
 
@@ -92,7 +93,7 @@ async function loop() {
     c.getContext("2d").drawImage(v, 0, 0, w, h);
     const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.75));
     try {
-      const r = await fetch(`/api/camera/frame?mode=${$("mode").value}`, { method: "POST", body: blob,
+      const r = await fetch(`/api/camera/frame?mode=${$("mode").value}${COLOURS}`, { method: "POST", body: blob,
         headers: { "Content-Type": "image/jpeg" } });
       const j = await r.json();
       show(j);
@@ -123,7 +124,7 @@ function show(j) {
 // ---- photo instead of live video: upload (or snap) one picture, then tap corners / colours on it
 let photoBlob = null;
 async function sendFrame(blob) {
-  const r = await fetch(`/api/camera/frame?mode=${$("mode").value}`, { method: "POST", body: blob,
+  const r = await fetch(`/api/camera/frame?mode=${$("mode").value}${COLOURS}`, { method: "POST", body: blob,
     headers: { "Content-Type": "image/jpeg" } });
   show(await r.json());
 }

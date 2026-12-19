@@ -164,14 +164,19 @@ class TapeVision(TableVision):
         self.tape = tape or TapeLayout()
         self.locked = None        # 4 corner pixels set by tapping (busy tablecloths: no auto search)
         self.empty = None         # top view of the empty table -> automatic mode
+        # Real phone (app): corners ONLY from the 4 tape crosses (auto search every AUTO_S, or taps); colour
+        # teaching off. Synthetic tests on plain tables may still use the simple "4 biggest white blobs".
+        self.blob_corners = True
+        self.use_colours = True
+        self._last_auto = -1e9
 
-    def lock_corners(self, frame, taps, radius=45):
+    def lock_corners(self, frame, taps, radius=45, snap=True):
         """Corners from 4 taps (any order around the table). Each tap is snapped to the centre of the
         small tape blob under it; big bright areas (glare, paper) are ignored and the tap is kept as is.
         The longer edge becomes the table x axis. The camera must not move afterwards."""
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV)
         pts = []
-        for x, y in taps:
+        for x, y in (taps if snap else []):
             x0, y0 = max(0, int(x) - radius), max(0, int(y) - radius)
             roi = hsv[y0:int(y) + radius + 1, x0:int(x) + radius + 1]
             p = np.array([x, y], dtype=np.float64)
@@ -182,7 +187,7 @@ class TapeVision(TableVision):
             if near:                                  # the tape blob closest to the finger
                 p = min(near, key=lambda n: n[0])[1] + [x0, y0]
             pts.append(p)
-        P = np.array(pts)
+        P = np.array(pts) if snap else np.array(taps, dtype=np.float64)
         # order: clockwise around the centre as seen in the image, starting top-left
         ctr = P.mean(axis=0)
         ang = np.arctan2(P[:, 1] - ctr[1], P[:, 0] - ctr[0])
@@ -281,10 +286,56 @@ class TapeVision(TableVision):
             scored.sort(key=lambda s: -s[0])
             if scored and (len(scored) == 1 or scored[0][0] - scored[1][0] > 1.0):
                 return True, self.lock_corners(frame, scored[0][1])
-            return False, []                       # several possible tables: let the user tap
+        P = self._three_plus_one(frame)
+        if P is not None:
+            return True, self.lock_corners(frame, P, snap=False)
         return False, [c[1] for c in strong]
 
-    def _inside(self, xy, margin=60):
+    def _three_plus_one(self, frame):
+        """One cross hidden or merged with something white next to it (a slipper, a sleeve): 3 good crosses
+        that make a table-shaped corner give the 4th by completing the parallelogram (a phone looking down
+        sees the table nearly without perspective). A weak cross found near that spot refines it.
+        Only used when exactly one 3-cross corner fits clearly better than any other."""
+        all_c = find_crosses(frame)
+        cands = [c for c in all_c if c[0] >= 2][:8]
+        if len(cands) < 3:
+            return None
+        h, w = frame.shape[:2]
+        tw, th = self._table_size()
+        ratio = max(tw, th) / min(tw, th)
+        best = []
+        for tri in combinations(range(len(cands)), 3):
+            for mid in tri:                                   # mid = the corner between the two others
+                a, c = [cands[i][1] for i in tri if i != mid]
+                b = cands[mid][1]
+                d = a + c - b
+                if not (-10 <= d[0] <= w + 10 and -10 <= d[1] <= h + 10):
+                    continue
+                sides = sorted([np.linalg.norm(a - b), np.linalg.norm(c - b)])
+                if sides[0] < 0.08 * min(h, w) or not (0.65 * ratio < sides[1] / sides[0] < 1.5 * ratio):
+                    continue
+                cosang = abs(np.dot(a - b, c - b)) / (sides[0] * sides[1])
+                if cosang > 0.35:                             # must be close to a right angle
+                    continue
+                sizes = [cands[i][2] for i in tri]
+                if max(sizes) > 2.5 * min(sizes):
+                    continue
+                near = [cc for cc in all_c if np.linalg.norm(cc[1] - d) < 0.06 * min(h, w)]
+                if near:                                      # a weak cross right there: use its centre
+                    d = min(near, key=lambda cc: np.linalg.norm(cc[1] - d))[1]
+                quad = np.array([b, a, d, c])
+                if not _good_quad(quad, 0.04 * h * w):
+                    continue
+                score = sum(cands[i][0] for i in tri) - 2 * cosang + (1 if near else 0)
+                best.append((score, quad))
+        best.sort(key=lambda s: -s[0])
+        if best and (len(best) == 1 or best[0][0] - best[1][0] > 1.0):
+            return best[0][1]
+        return None
+
+    AUTO_S = 1.0           # how often to look for the tape crosses while the table is not found
+
+    def _inside(self, xy, margin=-10):         # default: strictly ON the table, nothing from the floor or walls
         return -margin <= xy[0] <= self.cfg.table_w + margin and -margin <= xy[1] <= self.cfg.table_h + margin
 
     def process(self, frame, t: float, expected: dict | None = None) -> VisionFrame:
@@ -293,6 +344,10 @@ class TapeVision(TableVision):
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV)
         dets: list[Detection] = []
 
+        if self.locked is None and not self.blob_corners and t - self._last_auto >= self.AUTO_S:
+            self._last_auto = t                        # look for the 4 crosses by itself, once a second
+            ok, pts = self.auto_corners(frame)
+            self.track_info = "table found by its 4 crosses" if ok else f"looking for the 4 tape crosses ({len(pts)} found)"
         if self.locked is not None:
             P = self.locked
             if getattr(self, "ref", None) is not None:
@@ -302,8 +357,10 @@ class TapeVision(TableVision):
                     return VisionFrame(Scene(source="camera"), False, 0, dets, [], None)
                 self._fit_h(P, np.array(tp.corners, dtype=np.float64), smooth=False)
             cb = [(0.0, p, cv2.boxPoints(((p[0], p[1]), (24, 24), 45))) for p in P]
-        else:
+        elif self.blob_corners:
             cb = blobs(color_mask(hsv, tp.colors[tp.corner_color]), tp.min_area_px)
+        else:
+            cb = []
         if self.locked is None and self.H is not None:     # once calibrated, ignore same-coloured things away from the 4 corners
             want = np.array(tp.corners, dtype=np.float64)
             cb = [b for b in cb if np.min(np.linalg.norm(want - _apply(self.H, [b[1]])[0], axis=1)) < 120]
@@ -321,12 +378,17 @@ class TapeVision(TableVision):
             return VisionFrame(Scene(source="camera"), False, len(cb), dets, hands_px, None)
 
         hands_mm = [tuple(_apply(self.H, [[hx, hy]])[0]) for hx, hy, _ in hands_px]
-        for k, ((x, y), (_, _, score)) in enumerate(zip(hands_mm, hands_px)):
-            self._see(("hand", f"mp{k}"), float(x), float(y), t, score)
+        k = 0
+        for (x, y), (_, _, score) in zip(hands_mm, hands_px):
+            if self._inside((x, y), margin=80):            # a hand over the table (or reaching in at the edge)
+                self._see(("hand", f"mp{k}"), float(x), float(y), t, score)
+                k += 1
         if self.empty is not None:                    # automatic mode: what changed since the empty table
             self._auto_scene(frame, t, expected or {}, hands_mm, dets)
             return VisionFrame(self._build_scene(t), True, len(cb), dets, hands_px, self.H)
 
+        if not self.use_colours:                      # automatic mode not started yet: nothing is guessed
+            return VisionFrame(self._build_scene(t), True, len(cb), dets, hands_px, self.H)
         for name, cname in tp.objects.items():
             if not tp.colors.get(cname):          # colour not taught yet -> look for nothing
                 continue

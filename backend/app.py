@@ -200,27 +200,34 @@ _cam_lock = threading.Lock()
 def _vision(mode: str):
     if mode not in _VISION:
         if mode == "tape":
-            _VISION[mode] = TapeVision(TapeLayout.load(CAM_DIR / "tape_layout.json"), hand_model=str(HAND_MODEL))
+            v = TapeVision(TapeLayout.load(CAM_DIR / "tape_layout.json"), hand_model=str(HAND_MODEL))
+            v.blob_corners = False      # a real room has lots of white: only the 4 tape crosses make the table
+            v.use_colours = False       # automatic mode (empty table + plan); manual colours via ?colours
+            _VISION[mode] = v
         else:
             _VISION[mode] = TableVision(Layout.load(CAM_DIR / "layout.json"), hand_model=str(HAND_MODEL))
     return _VISION[mode]
 
 
 @app.post("/api/camera/frame")
-async def camera_frame(request: Request, mode: str = "tape"):
+async def camera_frame(request: Request, mode: str = "tape", colours: bool = False):
     frame = cv2.imdecode(np.frombuffer(await request.body(), np.uint8), cv2.IMREAD_COLOR)
     if frame is None:
         raise HTTPException(400, "not an image")
     with _cam_lock:
         v = _vision(mode)
         if mode == "tape":       # automatic mode matches what it finds to where the plan expects things
+            v.use_colours = colours
             exp = {n: (o.x, o.y) for n, o in STATE["plan"].objects.items()}
             vf = v.process(frame, time.monotonic(), expected=exp)
         else:
             vf = v.process(frame, time.monotonic())
         _CAM["frame"], _CAM["mode"] = frame, mode
         out = None
-        if vf.calibrated:
+        hint = None
+        if vf.calibrated and mode == "tape" and v.empty is None and not colours:
+            hint = "Table found. Clear the table and press 2. Table is empty"
+        elif vf.calibrated:
             out = run_check(STATE["plan"], vf.scene, log=False)
             key = (out["decision"], out["headline"])
             if key != _CAM["key"]:                       # log only when the decision changes
@@ -235,9 +242,9 @@ async def camera_frame(request: Request, mode: str = "tape"):
     ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
     _CAM["overlay"], _CAM["overlay_t"] = jpg.tobytes(), time.time()
     return {"calibrated": vf.calibrated, "corners_seen": vf.corners_seen, "hands": v.hand_status,
-            "decision": out["decision"] if out else None, "headline": out["headline"] if out else
+            "decision": out["decision"] if out else None, "headline": out["headline"] if out else hint or
             ("Table lost - point the camera back at the table" if getattr(v, "locked", None) is not None
-             else "Point the camera at the table, then tap its 4 corners"),
+             else "Looking for the 4 tape crosses - show the whole table (or press 1. Find corners)"),
             "tracking": getattr(v, "track_info", ""),
             "auto": getattr(v, "empty", None) is not None,
             "notifications": out["notifications"] if out else [], "scene": vf.scene.model_dump(),
@@ -333,6 +340,15 @@ def corners_reset():
 @app.get("/live")
 def live_page():
     return FileResponse(Path(__file__).resolve().parent.parent / "frontend" / "live.html")
+
+
+@app.get("/api/camera/raw.jpg")
+def camera_raw():
+    """Last frame exactly as the phone sent it (for tuning the cross finder)."""
+    if _CAM.get("frame") is None:
+        raise HTTPException(404, "no camera frame yet")
+    ok, jpg = cv2.imencode(".jpg", _CAM["frame"], [cv2.IMWRITE_JPEG_QUALITY, 92])
+    return Response(jpg.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/camera/overlay.jpg")

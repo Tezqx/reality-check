@@ -86,12 +86,13 @@ def test_phone_frame_endpoint():
     server._vision("tape").H = None
     server._vision("tape").tracks.clear()            # positions from the first (1550-frame) pass are not ours
     server._vision("tape").empty = None
+    server._vision("tape").blob_corners = True       # plain synthetic table: simple corner blobs are fine here
     try:
         for name, (x, y) in {"corner": TAPE.corners[0], "part": (400, 200), "tray": (700, 150)}.items():
             px = cv2.perspectiveTransform(np.float32([[[x, y]]]), M)[0, 0]
             assert cl.post("/api/camera/teach", json={"name": name, "x": int(px[0]), "y": int(px[1])}).status_code == 200
         tape.colors["box"] = [90, 255, 255]
-        j = cl.post("/api/camera/frame?mode=tape", content=jpg.tobytes()).json()
+        j = cl.post("/api/camera/frame?mode=tape&colours=1", content=jpg.tobytes()).json()
         assert j["calibrated"] and j["corners_seen"] == 4
         assert j["decision"] == "GO", j["headline"]
         assert j["overlay"].startswith("data:image/jpeg;base64,")
@@ -99,6 +100,7 @@ def test_phone_frame_endpoint():
     finally:
         tape.colors.update(saved)
         tape.corners = saved_corners
+        server._VISION.clear()
         tape.save(server.CAM_DIR / "tape_layout.json")
 
 
@@ -229,9 +231,22 @@ def test_auto_finds_tape_crosses_on_busy_cloth():
     assert e < 4
 
 
-def test_auto_never_guesses_with_three_crosses():
-    """Only 3 crosses visible (4th lost in glare): nothing is locked, the 3 are offered, the user taps the 4th."""
+def test_auto_completes_a_hidden_fourth_cross():
+    """4th cross lost in glare (or merged with a white slipper): the 3 others form the table corner, the 4th is
+    the parallelogram completion. Seen nearly from above -> a few mm error."""
     crosses = [t for x, y in TAPE.corners[:3] for t in _x_cross(x, y)]
-    frame = render(crosses + [("white", 170, 560, 200, 140, 0)], seed=6)   # glare where the 4th cross is
-    locked, P = TapeVision(TapeLayout()).auto_corners(frame)
-    assert not locked and len(P) == 3
+    top_down = np.float32([[160, 90], [1120, 90], [1120, 650], [160, 650]])
+    frame = render(crosses + [("white", 170, 560, 200, 140, 0)], seed=6, img_pts=top_down)
+    v = TapeVision(TapeLayout())
+    locked, P = v.auto_corners(frame)
+    assert locked
+    Mi = cv2.getPerspectiveTransform(top_down, TABLE_PTS)
+    err = max(min(math.dist(cv2.perspectiveTransform(np.float32([[p]]), Mi)[0, 0], c) for c in TAPE.corners) for p in P)
+    print(f"3 crosses + completed 4th: worst corner error {err:.1f} mm")
+    assert err < 15
+
+
+def test_auto_never_guesses_with_two_crosses():
+    crosses = [t for x, y in TAPE.corners[:2] for t in _x_cross(x, y)]
+    locked, P = TapeVision(TapeLayout()).auto_corners(render(crosses, seed=6))
+    assert not locked
