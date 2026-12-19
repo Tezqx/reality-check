@@ -213,7 +213,11 @@ async def camera_frame(request: Request, mode: str = "tape"):
         raise HTTPException(400, "not an image")
     with _cam_lock:
         v = _vision(mode)
-        vf = v.process(frame, time.monotonic())
+        if mode == "tape":       # automatic mode matches what it finds to where the plan expects things
+            exp = {n: (o.x, o.y) for n, o in STATE["plan"].objects.items()}
+            vf = v.process(frame, time.monotonic(), expected=exp)
+        else:
+            vf = v.process(frame, time.monotonic())
         _CAM["frame"], _CAM["mode"] = frame, mode
         out = None
         if vf.calibrated:
@@ -235,6 +239,7 @@ async def camera_frame(request: Request, mode: str = "tape"):
             ("Table lost - point the camera back at the table" if getattr(v, "locked", None) is not None
              else "Point the camera at the table, then tap its 4 corners"),
             "tracking": getattr(v, "track_info", ""),
+            "auto": getattr(v, "empty", None) is not None,
             "notifications": out["notifications"] if out else [], "scene": vf.scene.model_dump(),
             "overlay": "data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode()}
 
@@ -293,6 +298,27 @@ def auto_corners():
         locked, pts = v.auto_corners(_CAM["frame"])
         _CAM["taps"] = [] if locked else [(float(p[0]), float(p[1])) for p in pts]
         return {"locked": locked, "found": 4 if locked else len(pts)}
+
+
+@app.post("/api/camera/empty")
+def camera_empty():
+    """Automatic mode, step 1: the table is empty now - remember it. Afterwards everything new is found alone."""
+    with _cam_lock:
+        if _CAM["frame"] is None:
+            raise HTTPException(400, "no frame yet")
+        v = _vision("tape")
+        if v.H is None:
+            raise HTTPException(400, "find the table corners first")
+        v.set_empty(_CAM["frame"])
+        _CAM["key"] = None
+    return {"ok": True}
+
+
+@app.delete("/api/camera/empty")
+def camera_empty_clear():
+    with _cam_lock:
+        _vision("tape").clear_empty()
+    return {"ok": True}
 
 
 @app.post("/api/camera/corners/reset")

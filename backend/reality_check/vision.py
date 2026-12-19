@@ -1,4 +1,4 @@
-﻿"""Camera -> Scene.
+"""Camera -> Scene.
 
 Four ArUco markers at known spots on the table give the table frame (a homography from image pixels to
 table millimetres). Every other marker is a thing on the table: the part, the tray, obstacles. Hands come
@@ -96,15 +96,18 @@ def _apply(H, pts):
 
 
 class _Track:
-    __slots__ = ("x", "y", "t", "conf", "extra")
+    __slots__ = ("x", "y", "t", "conf", "extra", "hist")
 
-    def __init__(self, x, y, t, conf, extra=None):
+    def __init__(self, x, y, t, conf, extra=None, hist=None):
         self.x, self.y, self.t, self.conf, self.extra = x, y, t, conf, extra
+        self.hist = hist if hist is not None else []
 
 
 class TableVision:
     HOLD_S = {"object": 0.5, "obstacle": 1.5, "hand": 1.0}   # how long a lost thing is remembered
     SMOOTH_MM = 8.0                                          # jitter below this is averaged out
+    MEDIAN_N = 5          # position = median of the last N sightings: a hand-held camera wobbles; one bad
+                          # frame never moves an object, a real move shows after N//2+1 frames (~0.5 s)
 
     def __init__(self, layout: Layout | None = None, hand_model: str | None = None, cfg: Config = DEFAULT):
         self.layout = layout or Layout()
@@ -171,9 +174,11 @@ class TableVision:
     # ------------------------------------------------------------------ tracking
     def _see(self, key, x, y, t, conf, extra=None):
         tr = self.tracks.get(key)
+        hist = ((tr.hist if tr else []) + [(x, y)])[-self.MEDIAN_N:]
+        x, y = float(np.median([h[0] for h in hist])), float(np.median([h[1] for h in hist]))
         if tr and math.hypot(x - tr.x, y - tr.y) < self.SMOOTH_MM:
             x, y = 0.5 * (tr.x + x), 0.5 * (tr.y + y)
-        self.tracks[key] = _Track(x, y, t, conf, extra)
+        self.tracks[key] = _Track(x, y, t, conf, extra, hist)
 
     def _alive(self, kind, t):
         """Tracks of one kind, with confidence decayed for the time they were not seen."""

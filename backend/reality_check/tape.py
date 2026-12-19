@@ -1,4 +1,4 @@
-﻿"""Tape mode: no printed markers.
+"""Tape mode: no printed markers.
 
 * 4 pieces of tape (e.g. white tape on a darker table) mark the table corners. You MEASURE where their
   centres are in the table frame (mm) and write that into tape_layout.json - that is the calibration.
@@ -11,6 +11,7 @@ gets a low-confidence part and refuses to FIX), and white tape is invisible on a
 from __future__ import annotations
 
 import json
+import math
 from itertools import combinations
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -162,6 +163,7 @@ class TapeVision(TableVision):
         super().__init__(Layout(), hand_model=hand_model, cfg=cfg)
         self.tape = tape or TapeLayout()
         self.locked = None        # 4 corner pixels set by tapping (busy tablecloths: no auto search)
+        self.empty = None         # top view of the empty table -> automatic mode
 
     def lock_corners(self, frame, taps, radius=45):
         """Corners from 4 taps (any order around the table). Each tap is snapped to the centre of the
@@ -189,6 +191,7 @@ class TapeVision(TableVision):
         e = [np.linalg.norm(P[i] - P[(i + 1) % 4]) for i in range(4)]
         if e[0] + e[2] < e[1] + e[3]:                # long side of the table -> x axis
             P = np.roll(P, -1, axis=0)
+        P = self._keep_orientation(frame, P)
         self.locked = P
         self.H = None
         self._fit_h(P, np.array(self.tape.corners, dtype=np.float64))
@@ -206,6 +209,24 @@ class TapeVision(TableVision):
         g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         s = min(1.0, self.TRACK_W / g.shape[1])
         return (cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else g), s
+
+    def _keep_orientation(self, frame, P):
+        """Re-calibrating with the phone held differently (rotated, from the other side) must not flip the
+        table axes, or every object would seem to jump across the table. If the table from the previous
+        calibration can be found in this frame, number the new corners the same way as the old ones."""
+        if getattr(self, "ref", None) is None:
+            return P
+        old = self._track(frame)
+        if old is None:
+            return P
+        best = min(range(4), key=lambda k: np.linalg.norm(np.roll(P, -k, axis=0) - old, axis=1).sum())
+        Pk = np.roll(P, -best, axis=0)
+        size = np.linalg.norm(P[0] - P[2])
+        if np.linalg.norm(Pk - old, axis=1).max() < 0.25 * size:   # clearly the same 4 corners
+            e = [np.linalg.norm(Pk[i] - Pk[(i + 1) % 4]) for i in range(4)]
+            if e[0] + e[2] >= e[1] + e[3]:                             # still long edge = x axis
+                return Pk
+        return P
 
     def _make_ref(self, frame, P):
         if not hasattr(self, "orb"):
@@ -266,7 +287,8 @@ class TapeVision(TableVision):
     def _inside(self, xy, margin=60):
         return -margin <= xy[0] <= self.cfg.table_w + margin and -margin <= xy[1] <= self.cfg.table_h + margin
 
-    def process(self, frame, t: float) -> VisionFrame:
+    def process(self, frame, t: float, expected: dict | None = None) -> VisionFrame:
+        """expected: {name: (x, y)} where the plan wants the objects (used by the automatic mode)."""
         tp = self.tape
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV)
         dets: list[Detection] = []
@@ -298,6 +320,13 @@ class TapeVision(TableVision):
         if self.H is None:
             return VisionFrame(Scene(source="camera"), False, len(cb), dets, hands_px, None)
 
+        hands_mm = [tuple(_apply(self.H, [[hx, hy]])[0]) for hx, hy, _ in hands_px]
+        for k, ((x, y), (_, _, score)) in enumerate(zip(hands_mm, hands_px)):
+            self._see(("hand", f"mp{k}"), float(x), float(y), t, score)
+        if self.empty is not None:                    # automatic mode: what changed since the empty table
+            self._auto_scene(frame, t, expected or {}, hands_mm, dets)
+            return VisionFrame(self._build_scene(t), True, len(cb), dets, hands_px, self.H)
+
         for name, cname in tp.objects.items():
             if not tp.colors.get(cname):          # colour not taught yet -> look for nothing
                 continue
@@ -322,9 +351,94 @@ class TapeVision(TableVision):
                     k += 1
                     self._see(("obstacle", f"{cname}{k}"), float(x), float(y), t, 1.0, (w, h))
                     dets.append(Detection(-1, "obstacle", f"{cname}{k}", box, (float(x), float(y))))
-        for k, (hx, hy, score) in enumerate(hands_px):
-            x, y = _apply(self.H, [[hx, hy]])[0]
-            self._see(("hand", f"mp{k}"), float(x), float(y), t, score)
         return VisionFrame(self._build_scene(t), True, len(cb), dets, hands_px, self.H)
+
+    # ------------------------------------------------------------------ automatic mode (no teaching)
+    # 1. A photo of the EMPTY table is kept as a top view (mm grid). 2. Every frame is warped to the same top
+    # view and compared: whatever is new on the table is a thing. 3. Things are matched to the plan: the thing
+    # nearest to where the plan expects the part (within the FIX limit) IS the part, same for the tray. Every
+    # other thing is an obstacle - an unknown object is never invisible to the robot.
+    TOP_S = 0.5            # top-view pixels per mm
+    EDGE_MM = 35           # ignore a strip along the table edge (corner tape, edge misalignment)
+    MIN_MM2 = 500          # smaller changes are noise (a 22x22 mm thing is still found)
+    D_AB, D_L = 16.0, 42.0  # colour change / brightness change that counts as "something is here"
+
+    def _table_size(self):
+        c = np.array(self.tape.corners, dtype=np.float64)
+        return float(c[:, 0].max()), float(c[:, 1].max())
+
+    def _top(self, frame):
+        W, Hh = self._table_size()
+        S = np.diag([self.TOP_S, self.TOP_S, 1.0])
+        top = cv2.warpPerspective(frame, S @ self.H, (int(W * self.TOP_S), int(Hh * self.TOP_S)),
+                                  flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
+        lab = cv2.cvtColor(cv2.GaussianBlur(top, (9, 9), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+        return lab
+
+    def set_empty(self, frame) -> bool:
+        """Remember the empty table (needs the table corners first)."""
+        if self.H is None:
+            return False
+        self.empty = self._top(frame)
+        self.tracks = {k: v for k, v in self.tracks.items() if k[0] == "hand"}
+        self._ob_ids = 0
+        return True
+
+    def clear_empty(self):
+        self.empty = None
+
+    def _changes(self, frame):
+        """Things on the table that were not there when it was empty: (x, y, w, h, area) in mm."""
+        cur = self._top(frame)
+        if cur.shape != self.empty.shape:
+            return []
+        d = cur - self.empty
+        d -= np.median(d.reshape(-1, 3), axis=0)          # phone auto-exposure / white balance drift
+        dab = np.hypot(d[..., 1], d[..., 2])
+        mask = ((dab > self.D_AB) | (np.abs(d[..., 0]) > self.D_L)).astype(np.uint8)
+        e = int(self.EDGE_MM * self.TOP_S)
+        mask[:e, :], mask[-e:, :], mask[:, :e], mask[:, -e:] = 0, 0, 0, 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        n, lab, stats, cent = cv2.connectedComponentsWithStats(mask)
+        out = []
+        for i in range(1, n):
+            area = stats[i, cv2.CC_STAT_AREA] / self.TOP_S ** 2
+            if area < self.MIN_MM2:
+                continue
+            pts = np.column_stack(np.nonzero(lab == i)[::-1]).astype(np.float32)
+            (cx, cy), (w, h), ang = cv2.minAreaRect(pts)
+            box = cv2.boxPoints(((cx, cy), (w, h), ang)) / self.TOP_S        # mm
+            out.append((cx / self.TOP_S, cy / self.TOP_S, max(w, h) / self.TOP_S, min(w, h) / self.TOP_S,
+                        area, box))
+        return sorted(out, key=lambda o: -o[4])
+
+    def _auto_scene(self, frame, t, expected, hands_mm, dets):
+        Hinv = np.linalg.inv(self.H)
+        things = [o for o in self._changes(frame)
+                  if all(math.dist(o[:2], hm) > 220 for hm in hands_mm)]      # the hand/arm itself -> hands STOP
+        free = list(range(len(things)))
+        # plan matching: closest pairs first, each thing and each plan object used once
+        pairs = sorted((math.dist(things[i][:2], xy), name, i) for name, xy in expected.items() for i in free)
+        used_names = set()
+        for dist, name, i in pairs:
+            if name in used_names or i not in free or dist > self.cfg.fix_mm:
+                continue
+            used_names.add(name)
+            free.remove(i)
+            x, y = things[i][:2]
+            self._see(("object", name), x, y, t, 1.0)
+            dets.append(Detection(-1, "object", name, _apply(Hinv, things[i][5]), (x, y)))
+        for i in free:                                                       # everything else: obstacle
+            x, y, w, h, _, box = things[i]
+            prev = [(math.dist((tr.x, tr.y), (x, y)), k[1]) for k, tr in self.tracks.items() if k[0] == "obstacle"]
+            prev = [p for p in prev if p[0] < 80]
+            if prev:
+                oid = min(prev)[1]
+            else:
+                self._ob_ids = getattr(self, "_ob_ids", 0) + 1
+                oid = f"thing{self._ob_ids}"
+            self._see(("obstacle", oid), x, y, t, 1.0, (round(w), round(h)))
+            dets.append(Detection(-1, "obstacle", oid, _apply(Hinv, box), (x, y)))
 
 

@@ -84,6 +84,8 @@ def test_phone_frame_endpoint():
     saved, saved_corners = dict(tape.colors), list(tape.corners)
     tape.corners = [list(p) for p in TAPE.corners]     # this test uses the 1200x700 synthetic table
     server._vision("tape").H = None
+    server._vision("tape").tracks.clear()            # positions from the first (1550-frame) pass are not ours
+    server._vision("tape").empty = None
     try:
         for name, (x, y) in {"corner": TAPE.corners[0], "part": (400, 200), "tray": (700, 150)}.items():
             px = cv2.perspectiveTransform(np.float32([[[x, y]]]), M)[0, 0]
@@ -153,7 +155,8 @@ def test_handheld_camera_is_tracked():
     for k, (dx, dy, tilt) in enumerate([(25, -15, 10), (-40, 20, -20), (60, 35, 25)]):
         moved = IMG_PTS + np.float32([[dx, dy], [dx, dy + tilt], [dx, dy - tilt], [dx, dy]])
         f = render(CORNERS + specks + [("blue", 430, 260, 50, 50, 0)], seed=21, img_pts=moved)
-        vf = v.process(f, 0.2 * (k + 1))
+        for i in range(3):                                            # live video: a few frames per pose
+            vf = v.process(f, 0.2 * (k + 1) + 0.05 * i)
         assert vf.calibrated, v.track_info
         o = vf.scene.objects["part"]
         errs.append(math.dist((o.x, o.y), (430, 260)))
@@ -161,6 +164,46 @@ def test_handheld_camera_is_tracked():
     assert max(errs) < 5
     away = np.full_like(f0, 90)                                       # pointing at the floor
     assert not v.process(away, 1.0).calibrated
+
+def _busy_table(seed):
+    rng = np.random.default_rng(seed)
+    return [("white", float(rng.uniform(60, 1140)), float(rng.uniform(60, 640)), float(rng.uniform(6, 16)),
+             float(rng.uniform(5, 12)), float(rng.uniform(0, 180))) for _ in range(500)]
+
+
+def test_recalibrating_from_the_other_side_keeps_the_axes():
+    """Second calibration with the phone turned round (the table appears upside down): the corners are numbered
+    as before, so the part keeps its coordinates instead of jumping to the mirrored place."""
+    specks = _busy_table(31)
+    tl = TapeLayout(colors={"corner": [0, 0, 240], "part": None, "tray": None, "box": None})
+    v = TapeVision(tl)
+    scene = CORNERS + specks + [("blue", 300, 180, 50, 50, 0)]
+    f0 = render(scene, seed=31)
+    M0 = cv2.getPerspectiveTransform(TABLE_PTS, IMG_PTS)
+    v.lock_corners(f0, [cv2.perspectiveTransform(np.float32([[[x, y]]]), M0)[0, 0] for x, y in tl.corners])
+    px = cv2.perspectiveTransform(np.float32([[[300, 180]]]), M0)[0, 0]
+    tl.colors["part"] = sample_color(f0, int(px[0]), int(px[1]))
+    turned = np.roll(IMG_PTS, 2, axis=0) + np.float32([[15, 10]] * 4)     # same table seen rotated 180 deg
+    f1 = render(scene, seed=31, img_pts=turned)
+    M1 = cv2.getPerspectiveTransform(TABLE_PTS, turned)
+    v.lock_corners(f1, [cv2.perspectiveTransform(np.float32([[[x, y]]]), M1)[0, 0] for x, y in tl.corners])
+    v.tracks.clear()
+    o = v.process(f1, 1.0).scene.objects["part"]
+    print(f"after re-calibrating from the other side: part at ({o.x:.0f}, {o.y:.0f})")
+    assert math.dist((o.x, o.y), (300, 180)) < 5
+
+
+def test_shaky_frames_do_not_move_objects():
+    """One badly tracked frame (a jolt) is ignored; a real move shows up within 3 frames."""
+    from reality_check.vision import TableVision
+    tv = TableVision()
+    for i, x in enumerate([400, 401, 399, 400, 470, 400, 401]):          # 470 = one glitch frame
+        tv._see(("object", "part"), x, 200, i * 0.15, 1.0)
+        assert abs(tv.tracks[("object", "part")].x - 400) < 3, (i, tv.tracks[("object", "part")].x)
+    for i in range(3):                                                    # the part really moved 60 mm
+        tv._see(("object", "part"), 460, 200, 1.2 + i * 0.15, 1.0)
+    assert abs(tv.tracks[("object", "part")].x - 460) < 3
+
 
 def _x_cross(x, y, arm=60, width=16):
     return [("white", x, y, arm, width, 45), ("white", x, y, arm, width, -45)]

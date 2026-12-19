@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -43,7 +43,11 @@
 </div>
 <div class="bar" id="teachBar">
   <button id="cornersBtn">1. Find corners</button>
-  <span class="mut" style="padding:0">2. Teach colours:</span>
+  <button id="emptyBtn">2. Table is empty</button>
+  <span class="mut" style="padding:0">3. put the things on the table - found automatically</span>
+</div>
+<div class="bar" id="colorBar" style="display:none">
+  <span class="mut" style="padding:0">manual colours:</span>
   <button data-t="part">part</button>
   <button data-t="tray">tray</button>
   <button data-t="box">box</button>
@@ -110,7 +114,8 @@ function show(j) {
   $("notes").innerHTML = (j.notifications || []).map((n) => `<div>&#128227; ${esc(n)}</div>`).join("");
   const sc = j.scene || {}, objs = Object.entries(sc.objects || {})
     .map(([k, o]) => `${k} ${o.x.toFixed(0)},${o.y.toFixed(0)} (${o.confidence})`).join(" | ");
-  $("status").textContent = `corners ${j.corners_seen}/4 | ${objs || "no objects"} | ` +
+  $("emptyBtn").classList.toggle("on", !!j.auto);
+  $("status").textContent = `${j.auto ? "AUTO" : "no empty-table photo yet"} | corners ${j.corners_seen}/4 | ${objs || "no objects"} | ` +
     `${(sc.obstacles || []).length} obstacles | ${(sc.hands || []).length} hands | hands: ${j.hands}` +
     (j.tracking ? ` | ${j.tracking}` : "");
 }
@@ -140,9 +145,9 @@ const refresh = () => photoBlob && !running && setTimeout(() => sendFrame(photoB
 const esc = (s) => s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-document.querySelectorAll("#teachBar button").forEach((b) => b.onclick = () => {
+document.querySelectorAll("#colorBar button").forEach((b) => b.onclick = () => {
   teach = teach === b.dataset.t ? null : b.dataset.t;
-  document.querySelectorAll("#teachBar button").forEach((x) => x.classList.toggle("on", x.dataset.t === teach));
+  document.querySelectorAll("#colorBar button").forEach((x) => x.classList.toggle("on", x.dataset.t === teach));
   $("teachHint").style.display = teach ? "block" : "none";
   $("teachHint").textContent = teach ? `Tap on the ${teach}` : "";
 });
@@ -156,9 +161,8 @@ $("cornersBtn").onclick = async () => {
   const j = await (await fetch("/api/camera/auto_corners", { method: "POST" })).json();
   if (j.locked) {
     cornerTaps = -1;
-    $("teachHint").textContent = "Found all 4 crosses automatically";
+    $("teachHint").textContent = "Found all 4 crosses. Clear the table, then press 2";
     refresh();
-    setTimeout(() => document.querySelector("[data-t=part]").click(), 1200);
     return;
   }
   cornerTaps = j.found || 0;
@@ -179,9 +183,8 @@ out.addEventListener("click", async (e) => {
     if (j.locked) {
       cornerTaps = -1;
       $("cornersBtn").classList.remove("on");
-      $("teachHint").textContent = "Corners locked - keep the phone still";
+      $("teachHint").textContent = "Corners locked. Clear the table, then press 2";
       refresh();
-      setTimeout(() => document.querySelector("[data-t=part]").click(), 900);
     } else {
       $("teachHint").textContent = `Tap corner mark ${cornerTaps + 1} of 4`;
     }
@@ -198,7 +201,23 @@ out.addEventListener("click", async (e) => {
                          : document.querySelector(`[data-t=${teach}]`).click()), 700);
 });
 
-$("mode").onchange = () => $("teachBar").style.display = $("mode").value === "tape" ? "flex" : "none";
+$("emptyBtn").onclick = async () => {
+  if (teach) document.querySelector(`[data-t=${teach}]`).click();
+  const r = await fetch("/api/camera/empty", { method: "POST" });
+  const j = await r.json();
+  $("teachHint").style.display = "block";
+  $("teachHint").textContent = r.ok ? "Empty table remembered. Now put the things on the table"
+                                    : (j.detail || "failed");
+  $("emptyBtn").classList.toggle("on", r.ok);
+  refresh();
+  setTimeout(() => { $("teachHint").style.display = "none"; }, 3500);
+};
+$("mode").onchange = () => {
+  const tape = $("mode").value === "tape";
+  $("teachBar").style.display = tape ? "flex" : "none";
+};
+// manual colour teaching is only a fallback: open it with ?colours
+if (location.search.includes("colours")) $("colorBar").style.display = "flex";
 $("start").onclick = start;
 </script>
 </body>
