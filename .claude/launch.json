@@ -2,6 +2,13 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "reality-check-live",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["backend/serve.py"],
+      "env": { "RC_TABLE_W": "1550", "RC_TABLE_H": "800", "RC_BASE_Y": "400" },
+      "port": 8001
+    },
+    {
       "name": "reality-check",
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "uvicorn", "app:app", "--app-dir", "backend", "--host", "127.0.0.1", "--port", "8000"],

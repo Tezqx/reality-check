@@ -416,6 +416,8 @@ def main():
     ap.add_argument("--snapshots", type=str, default="", help="folder for PNG snapshots at key moments")
     ap.add_argument("--max-time", type=float, default=0, help="stop after this many sim seconds")
     ap.add_argument("--backend", default=BACKEND, help="e.g. https://127.0.0.1:8443 for the phone camera server")
+    ap.add_argument("--stream", action="store_true",
+                    help="send rendered 3D frames to the backend (shown in the web dashboard); use with --headless")
     ap.add_argument("--follow-camera", action="store_true",
                     help="digital twin: put part/tray/box/hand where the real camera sees them")
     a = ap.parse_args()
@@ -440,6 +442,31 @@ def main():
         shots.mkdir(parents=True, exist_ok=True)
         renderer = mujoco.Renderer(cell.m, 720, 1280)
     shot_keys = set()
+    streamer = {"r": mujoco.Renderer(cell.m, 450, 800), "next": 0.0} if a.stream else None
+
+    def view_cam():
+        cam = mujoco.MjvCamera()
+        w = GEO["table_w"] / 1000
+        cam.lookat[:] = [w / 2 - 0.15, 0.0, 0.1]
+        cam.distance, cam.azimuth, cam.elevation = 1.1 + w, 140, -35
+        return cam
+
+    def stream():
+        """POST a JPEG of the cell to /api/sim/frame ~7 times a second (real time)."""
+        now = time.time()
+        if not streamer or now < streamer["next"]:
+            return
+        streamer["next"] = now + 0.15
+        import cv2
+        mujoco.mj_forward(cell.m, cell.d)
+        streamer["r"].update_scene(cell.d, camera=view_cam())
+        img = cv2.cvtColor(streamer["r"].render(), cv2.COLOR_RGB2BGR)
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        try:
+            urllib.request.urlopen(urllib.request.Request(BACKEND + "/api/sim/frame", data=jpg.tobytes(),
+                                   headers={"Content-Type": "image/jpeg"}), timeout=1.0, context=_ctx()).read()
+        except Exception:
+            pass
 
     def snapshot(tag):
         if not renderer or tag in shot_keys:
@@ -490,6 +517,7 @@ def main():
         if detour and run.c.held:
             tag += "_carrying"
         snapshot(tag)
+        stream()
         cell.d.time += dt
         return True
 
@@ -498,7 +526,7 @@ def main():
 
     if a.headless:
         while tick():
-            if follower is not None:            # the camera lives in real time: do not run ahead of it
+            if follower is not None or streamer:   # real time: the camera and the viewer live in real time
                 time.sleep(dt)
             if a.max_time and cell.d.time > a.max_time:
                 break

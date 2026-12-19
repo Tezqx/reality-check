@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reality Check - live</title>
+<style>
+  :root { --bg:#0f1216; --card:#171b21; --line:#2a3038; --txt:#e6e9ee; --muted:#8b95a3;
+          --go:#2fbf71; --fix:#f5a524; --stop:#ef4444; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:14px/1.45 system-ui, Segoe UI, sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line); }
+  h1 { font-size:16px; letter-spacing:.08em; margin:0; }
+  .sub { color:var(--muted); font-size:13px; }
+  .spacer { flex:1; }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; background:var(--muted); margin-right:5px; }
+  .dot.on { background:var(--go); }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:12px; padding:12px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 8px; }
+  .view { position:relative; aspect-ratio:16/9; background:#0b0d10; border-radius:6px; overflow:hidden;
+          display:flex; align-items:center; justify-content:center; }
+  .view img { width:100%; height:100%; object-fit:contain; display:none; }
+  .view .empty { color:var(--muted); text-align:center; padding:20px; font-size:13px; }
+  .decision { grid-column: 1 / -1; display:flex; gap:14px; align-items:flex-start; }
+  .badge { min-width:92px; text-align:center; font-weight:800; font-size:26px; padding:10px 14px; border-radius:10px;
+           background:#222831; color:var(--muted); }
+  .badge.GO { background:rgba(47,191,113,.15); color:var(--go); border:2px solid var(--go); }
+  .badge.FIX { background:rgba(245,165,36,.15); color:var(--fix); border:2px solid var(--fix); }
+  .badge.STOP { background:rgba(239,68,68,.15); color:var(--stop); border:2px solid var(--stop); }
+  .headline { font-size:16px; font-weight:600; }
+  .notes { margin:6px 0 0; padding:0; list-style:none; }
+  .notes li { background:rgba(245,165,36,.1); border-left:3px solid var(--fix); padding:4px 8px; margin-top:4px; border-radius:4px; }
+  .checks { margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { font-size:12px; padding:2px 8px; border-radius:20px; border:1px solid var(--line); color:var(--muted); }
+  .chip.FIX { color:var(--fix); border-color:var(--fix); } .chip.STOP { color:var(--stop); border-color:var(--stop); }
+  .log { grid-column: 1 / -1; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td { padding:4px 6px; border-top:1px solid var(--line); vertical-align:top; }
+  td.t { color:var(--muted); white-space:nowrap; width:1%; }
+  td.d { font-weight:700; width:1%; }
+  .steps { color:var(--muted); font-size:13px; margin:0; padding-left:18px; }
+  a { color:#6aa9ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>REALITY CHECK</h1>
+  <span class="sub">live: phone camera &rarr; check &rarr; robot</span>
+  <span class="spacer"></span>
+  <span class="sub"><span class="dot" id="camDot"></span>camera</span>
+  <span class="sub"><span class="dot" id="simDot"></span>3D robot</span>
+</header>
+<main>
+  <div class="card">
+    <h2>1 &middot; What the camera sees</h2>
+    <div class="view"><img id="cam" alt="camera"><div class="empty" id="camEmpty">
+      No camera frames yet.<br>On the phone open <b id="phoneUrl">https://&lt;laptop-ip&gt;:8443/phone</b>,<br>
+      press <b>Live camera</b> or <b>Upload photo</b>.</div></div>
+  </div>
+  <div class="card">
+    <h2>2 &middot; What the robot does (3D simulation)</h2>
+    <div class="view"><img id="sim" alt="simulation"><div class="empty" id="simEmpty">
+      Simulator not running.<br><code>python sim/mujoco_cell.py --follow-camera --headless --stream --backend http://127.0.0.1:8001</code></div></div>
+  </div>
+  <div class="card decision">
+    <div class="badge" id="badge">&mdash;</div>
+    <div style="flex:1">
+      <div class="headline" id="headline">Waiting for the first check&hellip;</div>
+      <ul class="notes" id="notes"></ul>
+      <div class="checks" id="checks"></div>
+    </div>
+  </div>
+  <div class="card log">
+    <h2>Decision log (every change is recorded)</h2>
+    <table><tbody id="log"></tbody></table>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const j = async (u) => { const r = await fetch(u, { cache: "no-store" }); return r.ok ? r.json() : null; };
+
+function showImg(img, empty, url, fresh) {
+  if (!fresh) { img.style.display = "none"; empty.style.display = "block"; return; }
+  const n = new Image();
+  n.onload = () => { img.src = n.src; img.style.display = "block"; empty.style.display = "none"; };
+  n.src = url + "?t=" + Date.now();
+}
+
+let busy = false;
+async function tick() {
+  if (busy) return; busy = true;
+  try {
+    const st = await j("/api/live/status") || {};
+    const camOk = st.camera_age_s !== null && st.camera_age_s !== undefined && st.camera_age_s < 5;
+    const simOk = st.sim_age_s !== null && st.sim_age_s !== undefined && st.sim_age_s < 3;
+    $("camDot").classList.toggle("on", camOk); $("simDot").classList.toggle("on", simOk);
+    showImg($("cam"), $("camEmpty"), "/api/camera/overlay.jpg", st.camera_age_s != null);
+    showImg($("sim"), $("simEmpty"), "/api/sim/frame.jpg", simOk);
+
+    const s = await j("/api/sim/state");          // what the robot acted on (falls back to the camera check)
+    const r = s && s.result;
+    if (r) {
+      $("badge").className = "badge " + r.decision; $("badge").textContent = r.decision;
+      $("headline").textContent = r.headline;
+      $("notes").innerHTML = (r.notifications || []).map((n) => `<li>&#128227; ${esc(n.message || n)}</li>`).join("");
+      $("checks").innerHTML = (r.checks || []).map((c) =>
+        `<span class="chip ${c.status}">${esc(c.kind)}: ${esc(c.subject)} ${c.status}</span>`).join("");
+    }
+  } catch (e) { /* backend restarting */ }
+  busy = false;
+}
+async function loadLog() {
+  const rows = await j("/api/log?limit=12");
+  if (!rows) return;
+  $("log").innerHTML = rows.map((e) => {
+    const r = e.result || e;
+    const t = (e.time || "").split("T")[1] || "";
+    const col = { GO: "var(--go)", FIX: "var(--fix)", STOP: "var(--stop)" }[r.decision] || "";
+    return `<tr><td class="t">${esc(t.slice(0, 8))}</td><td class="d" style="color:${col}">${esc(r.decision)}</td><td>${esc(r.headline)}</td></tr>`;
+  }).join("");
+}
+$("phoneUrl").textContent = "https://" + (location.hostname === "127.0.0.1" || location.hostname === "localhost" ? "<laptop-ip>" : location.hostname) + ":8443/phone";
+tick(); loadLog();
+setInterval(tick, 250);
+setInterval(loadLog, 1500);
+</script>
+</body>
+</html>

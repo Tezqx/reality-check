@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -229,6 +229,7 @@ async def camera_frame(request: Request, mode: str = "tape"):
             cv2.putText(img, str(k + 1), (int(tx) + 24, int(ty) - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
                         (0, 230, 255), 2)
     ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    _CAM["overlay"], _CAM["overlay_t"] = jpg.tobytes(), time.time()
     return {"calibrated": vf.calibrated, "corners_seen": vf.corners_seen, "hands": v.hand_status,
             "decision": out["decision"] if out else None, "headline": out["headline"] if out else
             ("Table lost - point the camera back at the table" if getattr(v, "locked", None) is not None
@@ -301,6 +302,40 @@ def corners_reset():
         v = _vision("tape")
         v.locked, v.H = None, None
     return {"ok": True}
+
+
+@app.get("/live")
+def live_page():
+    return FileResponse(Path(__file__).resolve().parent.parent / "frontend" / "live.html")
+
+
+@app.get("/api/camera/overlay.jpg")
+def camera_overlay():
+    """Last annotated camera frame (for the laptop dashboard)."""
+    if not _CAM.get("overlay"):
+        raise HTTPException(404, "no camera frame yet")
+    return Response(_CAM["overlay"], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/sim/frame")
+async def sim_frame_put(request: Request):
+    """The simulator posts a rendered JPEG of the 3D cell a few times a second."""
+    _CAM["sim_frame"], _CAM["sim_frame_t"] = await request.body(), time.time()
+    return {"ok": True}
+
+
+@app.get("/api/sim/frame.jpg")
+def sim_frame_get():
+    if not _CAM.get("sim_frame"):
+        raise HTTPException(404, "no simulator frame yet")
+    return Response(_CAM["sim_frame"], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/live/status")
+def live_status():
+    now = time.time()
+    age = lambda k: round(now - _CAM[k], 1) if _CAM.get(k) else None
+    return {"camera_age_s": age("overlay_t"), "sim_age_s": age("sim_frame_t")}
 
 
 @app.get("/phone")
