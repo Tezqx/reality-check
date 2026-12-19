@@ -1,0 +1,20 @@
+DEF rc_plan( )
+  ; Reality Check export 2026-12-19T00:43:31  decision: FIX
+  ; coordinates in robot BASE frame, mm. Gripper I/O are placeholders ($OUT[1]).
+  $VEL.CP = 0.2
+  PTP {X 250.0, Y 100.0, Z 300.0, A 0, B 0, C 180}
+  ; pick1 (pick)
+  PTP {X 400.0, Y -150.0, Z 120.0, A 0, B 0, C 180}
+  LIN {X 400.0, Y -150.0, Z 20.0, A 0, B 0, C 180}
+  $OUT[1] = TRUE
+  WAIT SEC 0.3
+  LIN {X 400.0, Y -150.0, Z 120.0, A 0, B 0, C 180}
+  ; place1 (place)
+  PTP {X 780.0, Y -200.0, Z 140.0, A 0, B 0, C 180}
+  LIN {X 780.0, Y -200.0, Z 40.0, A 0, B 0, C 180}
+  $OUT[1] = FALSE
+  WAIT SEC 0.3
+  LIN {X 780.0, Y -200.0, Z 140.0, A 0, B 0, C 180}
+  PTP {X 250.0, Y 100.0, Z 300.0, A 0, B 0, C 180}
+END
+

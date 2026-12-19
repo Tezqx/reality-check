@@ -1,0 +1,206 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Reality Check - phone camera</title>
+<style>
+  :root { --go:#2fbf71; --fix:#f0a020; --stop:#e5484d; --bg:#111418; --fg:#e8eaed; --mut:#8a9099; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.35 system-ui, -apple-system, sans-serif; }
+  #banner { padding:12px 14px; font-weight:650; font-size:17px; background:#333; min-height:52px; }
+  #banner.GO { background:var(--go); } #banner.FIX { background:var(--fix); color:#1a1200; }
+  #banner.STOP { background:var(--stop); }
+  #notes { padding:0 14px; color:#ffd27a; font-size:14px; }
+  #notes div { margin-top:6px; }
+  #view { position:relative; margin-top:8px; }
+  #view img { width:100%; display:block; touch-action:manipulation; }
+  #teachHint { position:absolute; left:8px; top:8px; background:#000c; color:#ffe066; padding:6px 10px;
+               border-radius:6px; font-weight:600; display:none; pointer-events:none; }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; padding:10px 14px; align-items:center; }
+  button, select { background:#252a31; color:var(--fg); border:1px solid #3a414b; border-radius:8px;
+                   padding:9px 12px; font:inherit; }
+  button.on { background:#ffe066; color:#111; border-color:#ffe066; }
+  #start { background:var(--go); color:#062; font-weight:700; border:0; }
+  .mut { color:var(--mut); font-size:13px; padding:0 14px 16px; }
+  video, canvas { display:none; }
+</style>
+</head>
+<body>
+<div id="banner">Tap "Start camera"</div>
+<div id="notes"></div>
+<div id="view"><img id="out" alt=""><div id="teachHint"></div></div>
+
+<div class="bar">
+  <button id="start">Start camera</button>
+  <label><button type="button" onclick="document.getElementById('photo').click()">Upload photo</button>
+    <input id="photo" type="file" accept="image/*" style="display:none"></label>
+  <select id="mode">
+    <option value="tape">Tape + colours</option>
+    <option value="aruco">ArUco markers</option>
+  </select>
+  <span id="fps" class="mut" style="padding:0"></span>
+</div>
+<div class="bar" id="teachBar">
+  <button id="cornersBtn">1. Find corners</button>
+  <span class="mut" style="padding:0">2. Teach colours:</span>
+  <button data-t="part">part</button>
+  <button data-t="tray">tray</button>
+  <button data-t="box">box</button>
+</div>
+<div class="mut" id="status"></div>
+
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const v = $("v"), c = $("c"), out = $("out");
+let running = false, teach = null, frames = 0, t0 = performance.now(), lastW = 0, lastH = 0;
+
+async function start() {
+  photoBlob = null;
+  if (!window.isSecureContext || !navigator.mediaDevices) {
+    $("banner").textContent = "Camera needs HTTPS: open https://<laptop-ip>:8443/phone";
+    return;
+  }
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    v.srcObject = s;
+    await v.play();
+  } catch (e) {
+    $("banner").textContent = "Camera blocked: " + e.name;
+    return;
+  }
+  try { await navigator.wakeLock?.request("screen"); } catch {}
+  $("start").style.display = "none";
+  running = true;
+  loop();
+}
+
+async function loop() {
+  while (running) {
+    const t = performance.now();
+    const w = Math.min(1280, v.videoWidth), h = Math.round(v.videoHeight * w / v.videoWidth);
+    if (!w) { await sleep(100); continue; }
+    c.width = w; c.height = h; lastW = w; lastH = h;
+    c.getContext("2d").drawImage(v, 0, 0, w, h);
+    const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.75));
+    try {
+      const r = await fetch(`/api/camera/frame?mode=${$("mode").value}`, { method: "POST", body: blob,
+        headers: { "Content-Type": "image/jpeg" } });
+      const j = await r.json();
+      show(j);
+    } catch (e) {
+      $("banner").className = "STOP";
+      $("banner").textContent = "STOP - laptop not reachable";
+    }
+    frames++;
+    const el = (performance.now() - t0) / 1000;
+    if (el > 2) { $("fps").textContent = (frames / el).toFixed(1) + " checks/s"; frames = 0; t0 = performance.now(); }
+    await sleep(Math.max(0, 150 - (performance.now() - t)));
+  }
+}
+
+function show(j) {
+  out.src = j.overlay;
+  $("banner").className = j.decision || "";
+  $("banner").textContent = j.headline;
+  $("notes").innerHTML = (j.notifications || []).map((n) => `<div>&#128227; ${esc(n)}</div>`).join("");
+  const sc = j.scene || {}, objs = Object.entries(sc.objects || {})
+    .map(([k, o]) => `${k} ${o.x.toFixed(0)},${o.y.toFixed(0)} (${o.confidence})`).join(" | ");
+  $("status").textContent = `corners ${j.corners_seen}/4 | ${objs || "no objects"} | ` +
+    `${(sc.obstacles || []).length} obstacles | ${(sc.hands || []).length} hands | hands: ${j.hands}` +
+    (j.tracking ? ` | ${j.tracking}` : "");
+}
+
+// ---- photo instead of live video: upload (or snap) one picture, then tap corners / colours on it
+let photoBlob = null;
+async function sendFrame(blob) {
+  const r = await fetch(`/api/camera/frame?mode=${$("mode").value}`, { method: "POST", body: blob,
+    headers: { "Content-Type": "image/jpeg" } });
+  show(await r.json());
+}
+$("photo").onchange = async () => {
+  const f = $("photo").files[0];
+  if (!f) return;
+  running = false;
+  const bmp = await createImageBitmap(f);
+  const w = Math.min(1280, bmp.width), h = Math.round(bmp.height * w / bmp.width);
+  c.width = w; c.height = h; lastW = w; lastH = h;
+  c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+  photoBlob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.85));
+  $("start").style.display = "";
+  $("start").textContent = "Live camera";
+  await sendFrame(photoBlob);
+};
+const refresh = () => photoBlob && !running && setTimeout(() => sendFrame(photoBlob), 50);
+
+const esc = (s) => s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+document.querySelectorAll("#teachBar button").forEach((b) => b.onclick = () => {
+  teach = teach === b.dataset.t ? null : b.dataset.t;
+  document.querySelectorAll("#teachBar button").forEach((x) => x.classList.toggle("on", x.dataset.t === teach));
+  $("teachHint").style.display = teach ? "block" : "none";
+  $("teachHint").textContent = teach ? `Tap on the ${teach}` : "";
+});
+
+let cornerTaps = -1;   // -1 = not tapping corners
+$("cornersBtn").onclick = async () => {
+  await fetch("/api/camera/corners/reset", { method: "POST" });
+  if (teach) document.querySelector(`[data-t=${teach}]`).click();
+  $("teachHint").style.display = "block";
+  $("teachHint").textContent = "Looking for the tape crosses...";
+  const j = await (await fetch("/api/camera/auto_corners", { method: "POST" })).json();
+  if (j.locked) {
+    cornerTaps = -1;
+    $("teachHint").textContent = "Found all 4 crosses automatically";
+    refresh();
+    setTimeout(() => document.querySelector("[data-t=part]").click(), 1200);
+    return;
+  }
+  cornerTaps = j.found || 0;
+  $("cornersBtn").classList.add("on");
+  $("teachHint").textContent = cornerTaps
+    ? `Found ${cornerTaps} cross(es) - tap the other ${4 - cornerTaps}`
+    : "Tap corner mark 1 of 4";
+  refresh();
+};
+
+out.addEventListener("click", async (e) => {
+  const r = out.getBoundingClientRect();
+  const x = Math.round((e.clientX - r.left) / r.width * lastW), y = Math.round((e.clientY - r.top) / r.height * lastH);
+  if (cornerTaps >= 0) {
+    const j = await (await fetch("/api/camera/corner_tap", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ x, y }) })).json();
+    cornerTaps = j.taps;
+    if (j.locked) {
+      cornerTaps = -1;
+      $("cornersBtn").classList.remove("on");
+      $("teachHint").textContent = "Corners locked - keep the phone still";
+      refresh();
+      setTimeout(() => document.querySelector("[data-t=part]").click(), 900);
+    } else {
+      $("teachHint").textContent = `Tap corner mark ${cornerTaps + 1} of 4`;
+    }
+    return;
+  }
+  if (!teach) return;
+  const res = await fetch("/api/camera/teach", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: teach, x, y }) });
+  const j = await res.json();
+  $("teachHint").textContent = res.ok ? `${teach} learned` : (j.detail || "failed");
+  refresh();
+  const order = ["part", "tray", "box"], next = order[order.indexOf(teach) + 1];
+  setTimeout(() => (next ? document.querySelector(`[data-t=${next}]`).click()
+                         : document.querySelector(`[data-t=${teach}]`).click()), 700);
+});
+
+$("mode").onchange = () => $("teachBar").style.display = $("mode").value === "tape" ? "flex" : "none";
+$("start").onclick = start;
+</script>
+</body>
+</html>
+

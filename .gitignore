@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# secrets / local only
+# (self-signed HTTPS key for the phone page - never commit; recreate with python backend/make_cert.py)
+backend/certs/
+.claude/settings.local.json
+
+# runtime output
+backend/logs/
+camera/shots/
+camera/hand_landmarker.task
+
+# photos of the home test table (private)
+camera/table_photo.jpg
+camera/your_table_test.jpg
+camera/phone_page_demo.jpg
+camera/shake_test.jpg

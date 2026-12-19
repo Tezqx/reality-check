@@ -1,0 +1,42 @@
+{
+  "corner_color": "corner",
+  "corners": [
+    [
+      0,
+      0
+    ],
+    [
+      1550,
+      0
+    ],
+    [
+      1550,
+      800
+    ],
+    [
+      0,
+      800
+    ]
+  ],
+  "colors": {
+    "corner": [
+      0,
+      0,
+      235
+    ],
+    "part": null,
+    "tray": null,
+    "box": null
+  },
+  "objects": {
+    "part": "part",
+    "tray": "tray"
+  },
+  "obstacles": {
+    "box": [
+      120,
+      100
+    ]
+  },
+  "min_area_px": 60
+}
