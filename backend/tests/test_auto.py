@@ -131,7 +131,7 @@ def test_start_positions_become_the_plan():
     saved = server.STATE["plan"], server.STATE.get("learned")
     try:
         server.STATE["plan"], server.STATE["learned"] = default_plan(), False
-        v = SimpleNamespace(last_things=[(262, 152, 60, 60, 3600), (781, 215, 150, 110, 16500)], tracks={})
+        v = SimpleNamespace(last_things=[(262, 152, 60, 60, 3600), (781, 215, 150, 110, 16500)], tracks={}, last_t=0.0)
         vf = SimpleNamespace(scene=Scene())
         server._CAM.update(stable_since=None, learn_prev=None)
         assert "keep still" in server._learn_step(v, vf)
@@ -146,5 +146,54 @@ def test_start_positions_become_the_plan():
         hand = SimpleNamespace(scene=Scene(hands=[{"x": 500, "y": 300}]))
         server.STATE["learned"] = False
         assert "Hand" in server._learn_step(v, hand)          # never learns while a hand is over the table
+    finally:
+        server.STATE["plan"], server.STATE["learned"] = saved
+
+
+def test_part_and_tray_are_followed_when_moved():
+    """After learning, the tray is pushed 300 mm in small steps: it stays 'tray' all the way. The part is
+    lifted (gone 2 s) and put down 350 mm away: recognised again by its size."""
+    v, cloth = _ready()
+    part, tray = ("blue", 400, 200, 50, 50, 0), ("green", 700, 150, 120, 80, 0)
+    _run(v, render(CORNERS + cloth + [part, tray], seed=41), 1.0)
+    v.ident = {"part": (400, 200, v.last_t, 2500), "tray": (700, 150, v.last_t, 9600)}
+    t = 2.0
+    for k in range(1, 6):                                   # tray pushed 60 mm per frame
+        tr = ("green", 700 + 60 * k, 150 + 20 * k, 120, 80, 0)
+        sc = v.process(render(CORNERS + cloth + [part, tr], seed=41), t, EXPECTED).scene
+        t += 0.15
+        assert "tray" in v.ident and abs(v.ident["tray"][0] - (700 + 60 * k)) < 8, (k, v.ident)
+    tr = ("green", 1000, 250, 120, 80, 0)
+    sc = _run(v, render(CORNERS + cloth + [tr], seed=41), t).scene      # part lifted off the table
+    assert "part" not in sc.objects
+    t += 2.0
+    sc = _run(v, render(CORNERS + cloth + [("blue", 650, 520, 50, 50, 0), tr], seed=41), t).scene
+    assert "part" in sc.objects and math.dist((sc.objects["part"].x, sc.objects["part"].y), (650, 520)) < 8
+    assert math.dist((sc.objects["tray"].x, sc.objects["tray"].y), (1000, 250)) < 8
+    assert sc.obstacles == []
+
+
+def test_plan_follows_a_thing_that_came_to_rest():
+    """Moved 250 mm and left there: STOP while it is fresh, new plan after 2 s at rest (logged); a 40 mm move
+    stays a FIX (the robot adapts, the plan is not rewritten)."""
+    from types import SimpleNamespace
+    import app as server
+    from reality_check.models import Scene
+    saved = server.STATE["plan"], server.STATE.get("learned")
+    try:
+        server.STATE["plan"], server.STATE["learned"] = default_plan(), True
+        server._CAM["rest"] = {}
+        vf = SimpleNamespace(scene=Scene(objects={"part": {"x": 400, "y": 200}, "tray": {"x": 950, "y": 150}}))
+        server._plan_follows(vf)
+        assert server.STATE["plan"].objects["tray"].x == 700             # just moved: not yet
+        server._CAM["rest"] = {n: (x, y, t - 3) for n, (x, y, t) in server._CAM["rest"].items()}
+        server._plan_follows(vf)
+        assert server.STATE["plan"].objects["tray"].x == 950             # at rest 2 s+: the plan follows
+        place = [s for s in server.STATE["plan"].steps if s.action == "place"][0]
+        assert place.x == 950 + (default_plan().steps[1].x - 700)
+        vf2 = SimpleNamespace(scene=Scene(objects={"part": {"x": 440, "y": 200}, "tray": {"x": 950, "y": 150}}))
+        server._CAM["rest"] = {"part": (440, 200, 0.0), "tray": (950, 150, 0.0)}
+        server._plan_follows(vf2)
+        assert server.STATE["plan"].objects["part"].x == 400             # 40 mm: stays a FIX
     finally:
         server.STATE["plan"], server.STATE["learned"] = saved

@@ -18,6 +18,7 @@ import json
 import math
 import time
 import ssl
+import sys
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -421,6 +422,11 @@ def demo_script(cell: Cell, run: Runner):
 # ---------------------------------------------------------------- main loop
 def main():
     global BACKEND
+    for stream in (sys.stdout, sys.stderr):      # any console: never crash on an emoji
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="run the scripted demo timeline")
     ap.add_argument("--headless", action="store_true", help="no window (for tests / CI)")

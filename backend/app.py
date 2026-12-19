@@ -253,6 +253,8 @@ async def camera_frame(request: Request, mode: str = "tape", colours: bool = Fal
                 out = run_check(STATE["plan"], vf.scene, log=True)
                 _CAM["key"] = key
             _publish_camera(vf.scene, out)
+            if auto and STATE.get("learned"):
+                _plan_follows(vf)
         img = draw(frame.copy(), vf, out, STATE["plan"] if (STATE.get("learned") or not auto) else None)
         for k, (tx, ty) in enumerate(_CAM.get("taps") or []):          # corners found/tapped so far
             cv2.circle(img, (int(tx), int(ty)), 22, (0, 230, 255), 3)
@@ -282,6 +284,33 @@ class Teach(BaseModel):
 LEARN_S = 2.0          # things must lie still this long (and no hand over the table) to become the plan
 
 
+def _plan_follows(vf):
+    """The plan follows the things. A small move (up to the FIX limit) stays a FIX: the robot corrects its
+    path by itself, which is the point of the check. A bigger move is a STOP while it happens; once the
+    thing has lain still for LEARN_S with no hand over the table, its new place becomes the plan (logged)."""
+    plan, now = STATE["plan"], time.time()
+    rest = _CAM.setdefault("rest", {})
+    moved = {}
+    for name, o in vf.scene.objects.items():
+        r = rest.get(name)
+        if r is None or math.dist((o.x, o.y), r[:2]) > 15:
+            rest[name] = (o.x, o.y, now)                  # (re)started moving
+            continue
+        p = plan.objects.get(name)
+        if p is None or vf.scene.hands or now - r[2] < LEARN_S:
+            continue
+        off = math.dist((o.x, o.y), (p.x, p.y))
+        if off > DEFAULT.fix_mm:
+            moved[name] = (XY(x=o.x - p.x, y=o.y - p.y), off)
+    if moved:
+        STATE["plan"], _ = correct_plan(plan, {n: d for n, (d, _) in moved.items()})
+        _CAM["key"] = None
+        for n, (d, off) in moved.items():
+            o = vf.scene.objects[n]
+            _append_log_note(f"{n} now lies {off:.0f} mm from its old place, at ({o.x:.0f}, {o.y:.0f}) mm - "
+                             f"new plan")
+
+
 def _learn_step(v, vf) -> str:
     """No plan yet: the first stable arrangement on the table IS the plan. Smallest thing = part (it is
     picked up), largest = tray (it is placed into); anything else stays an obstacle."""
@@ -309,6 +338,7 @@ def _learn_step(v, vf) -> str:
     STATE["plan"], _ = correct_plan(plan, deltas)
     STATE["learned"] = True
     v.tracks = {k: t for k, t in v.tracks.items() if k[0] == "hand"}
+    v.ident = {n: (f[0], f[1], v.last_t, f[4]) for n, f in found.items()}     # who is who, and how big
     _CAM["key"], _CAM["stable_since"], _CAM["learn_prev"] = None, None, None
     part, tray = found["part"], found["tray"]
     _append_log_note(f"start positions learned: part ({part[0]:.0f}, {part[1]:.0f}), "
@@ -321,7 +351,9 @@ def plan_relearn():
     """Forget the learned start positions; the next still arrangement on the table becomes the plan."""
     with _cam_lock:
         STATE["learned"] = False
-        _CAM["stable_since"], _CAM["learn_prev"], _CAM["key"] = None, None, None
+        _CAM["stable_since"], _CAM["learn_prev"], _CAM["key"], _CAM["rest"] = None, None, None, {}
+        if "tape" in _VISION:
+            _VISION["tape"].ident = {}
     return {"ok": True}
 
 

@@ -165,6 +165,8 @@ class TapeVision(TableVision):
         self.locked = None        # 4 corner pixels set by tapping (busy tablecloths: no auto search)
         self.empty = None         # top view of the empty table -> automatic mode
         self.last_things = []
+        self.ident = {}           # name -> (x, y, t last seen, area mm2): who is who on the table
+        self.last_t = 0.0
         # Real phone (app): corners ONLY from the 4 tape crosses (auto search every AUTO_S, or taps); colour
         # teaching off. Synthetic tests on plain tables may still use the simple "4 biggest white blobs".
         self.blob_corners = True
@@ -348,6 +350,7 @@ class TapeVision(TableVision):
 
     def process(self, frame, t: float, expected: dict | None = None) -> VisionFrame:
         """expected: {name: (x, y)} where the plan wants the objects (used by the automatic mode)."""
+        self.last_t = t
         tp = self.tape
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV)
         dets: list[Detection] = []
@@ -432,6 +435,7 @@ class TapeVision(TableVision):
     EDGE_MM = 35           # ignore a strip along the table edge (corner tape, edge misalignment)
     MIN_MM2 = 500          # smaller changes are noise (a 22x22 mm thing is still found)
     D_AB, D_L = 16.0, 42.0  # colour change / brightness change that counts as "something is here"
+    MOVE_MM = 250           # a followed thing can move this far between two frames (pushed by hand)
 
     def _table_size(self):
         c = np.array(self.tape.corners, dtype=np.float64)
@@ -451,6 +455,7 @@ class TapeVision(TableVision):
             return False
         self.empty = self._top(frame)
         self.tracks = {k: v for k, v in self.tracks.items() if k[0] == "hand"}
+        self.ident = {}
         self._ob_ids = 0
         return True
 
@@ -489,15 +494,37 @@ class TapeVision(TableVision):
                   if all(math.dist(o[:2], hm) > 220 for hm in hands_mm)]      # the hand/arm itself -> hands STOP
         self.last_things = [o[:5] for o in things]          # (x, y, w, h, area): used to learn start positions
         free = list(range(len(things)))
-        # plan matching: closest pairs first, each thing and each plan object used once
-        pairs = sorted((math.dist(things[i][:2], xy), name, i) for name, xy in expected.items() for i in free)
+        # Who is who. Each named thing (part, tray) is FOLLOWED from frame to frame: seen a moment ago -> the
+        # nearest thing within MOVE_MM is it, wherever it goes. Lost for a while (picked up, carried, put down
+        # elsewhere) -> a thing of about its size anywhere on the table is it. Never seen yet -> it must lie
+        # within the FIX limit of where the plan expects it. Closest/cheapest pairs first, each used once.
+        pairs = []
+        for name, xy in expected.items():
+            ax, ay, at, area = self.ident.get(name, (xy[0], xy[1], -1e9, None))
+            recent = t - at < 1.0
+            for i in free:
+                d = math.dist(things[i][:2], (ax, ay))
+                if recent and d <= self.MOVE_MM:
+                    cost = d
+                elif not recent and area:
+                    ratio = things[i][4] / area
+                    if not 0.4 < ratio < 2.5:
+                        continue
+                    cost = 400 + 0.2 * d + 300 * abs(math.log(ratio))
+                elif not recent and d <= self.cfg.fix_mm:
+                    cost = 400 + d
+                else:
+                    continue
+                pairs.append((cost, name, i))
         used_names = set()
-        for dist, name, i in pairs:
-            if name in used_names or i not in free or dist > self.cfg.fix_mm:
+        for _, name, i in sorted(pairs):
+            if name in used_names or i not in free:
                 continue
             used_names.add(name)
             free.remove(i)
             x, y = things[i][:2]
+            old = self.ident.get(name)
+            self.ident[name] = (x, y, t, old[3] if old and old[3] else None)
             self._see(("object", name), x, y, t, 1.0)
             dets.append(Detection(-1, "object", name, _apply(Hinv, things[i][5]), (x, y)))
         for i in free:                                                       # everything else: obstacle
