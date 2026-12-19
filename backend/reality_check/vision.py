@@ -306,8 +306,13 @@ def draw(frame, vf: VisionFrame, result: dict | None = None, plan: Plan | None =
                           True, KIND_COL["obstacle"], 2)
         dec = result.get("decision") if result else None
         if plan is not None:                       # where the program THINKS things are
-            for n, p in plan.objects.items():
-                cv2.circle(img, tuple(P([[p.x, p.y]])[0]), 9, (255, 255, 255), 1)
+            for n, p in plan.objects.items():          # where the plan wants each thing: big, easy to see
+                c = tuple(int(v) for v in P([[p.x, p.y]])[0])
+                r100 = int(np.linalg.norm(P([[p.x + cfg.fix_mm, p.y]])[0] - np.array(c)))   # FIX radius
+                col = (255, 200, 0) if n == "part" else (255, 0, 255)
+                cv2.circle(img, c, max(r100, 12), col, 2)
+                cv2.drawMarker(img, c, col, cv2.MARKER_CROSS, 22, 3)
+                _label(img, f"{n.upper()} HERE", (c[0] - 40, c[1] - max(r100, 12) - 8), col)
         cp = (result or {}).get("corrected_plan")
         if cp:                                     # the path the robot would actually take
             pts = [[cp["home"]["x"], cp["home"]["y"]]] + [[s["x"], s["y"]] for s in cp["steps"]] + \

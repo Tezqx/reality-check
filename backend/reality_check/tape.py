@@ -164,6 +164,7 @@ class TapeVision(TableVision):
         self.tape = tape or TapeLayout()
         self.locked = None        # 4 corner pixels set by tapping (busy tablecloths: no auto search)
         self.empty = None         # top view of the empty table -> automatic mode
+        self.last_things = []
         # Real phone (app): corners ONLY from the 4 tape crosses (auto search every AUTO_S, or taps); colour
         # teaching off. Synthetic tests on plain tables may still use the simple "4 biggest white blobs".
         self.blob_corners = True
@@ -486,6 +487,7 @@ class TapeVision(TableVision):
         Hinv = np.linalg.inv(self.H)
         things = [o for o in self._changes(frame)
                   if all(math.dist(o[:2], hm) > 220 for hm in hands_mm)]      # the hand/arm itself -> hands STOP
+        self.last_things = [o[:5] for o in things]          # (x, y, w, h, area): used to learn start positions
         free = list(range(len(things)))
         # plan matching: closest pairs first, each thing and each plan object used once
         pairs = sorted((math.dist(things[i][:2], xy), name, i) for name, xy in expected.items() for i in free)

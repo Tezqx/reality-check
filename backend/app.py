@@ -1,5 +1,6 @@
 """Reality Check API.  Run:  python -m uvicorn app:app --port 8000   (from backend/)"""
 import json
+import math
 import threading
 import uuid
 from datetime import datetime
@@ -17,12 +18,12 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from reality_check.checker import check_plan
+from reality_check.checker import check_plan, check_reach, correct_plan
 from reality_check.config import DEFAULT
 from reality_check.evaluation import evaluate
 from reality_check.explain import rephrase_with_ollama
 from reality_check.export import to_krl, to_robot_frame
-from reality_check.models import CheckRequest, CheckResult, Plan, Scene
+from reality_check.models import XY, CheckRequest, CheckResult, Plan, Scene
 from reality_check.sample import default_plan
 from reality_check.tape import TapeLayout, TapeVision, sample_color
 from reality_check.vision import Layout, TableVision, draw
@@ -37,6 +38,15 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 _lock = threading.Lock()
 STATE = {"plan": default_plan(), "sim": None}  # active plan; last cycle reported by iiQWorks.Sim
+
+
+def _append_log_note(text: str):
+    """A plain event in the decision log (e.g. 'start positions learned')."""
+    entry = {"id": uuid.uuid4().hex[:8], "time": datetime.now().isoformat(timespec="milliseconds"),
+             "plan": "plan", "source": "camera", "decision": "PLAN", "headline": text, "notifications": [],
+             "checks": []}
+    with _lock, LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
 
 
 def write_log(plan: Plan, scene: Scene, res: CheckResult) -> dict:
@@ -192,6 +202,7 @@ def camera_state():
 # ---- phone camera (browser page /phone sends JPEG frames; vision runs here) -------------
 CAM_DIR = ROOT.parent / "camera"
 HAND_MODEL = CAM_DIR / "hand_landmarker.task"
+EMPTY_FILE = CAM_DIR / "empty_table_top.npy"
 _VISION: dict = {}
 _CAM = {"frame": None, "key": None}
 _cam_lock = threading.Lock()
@@ -203,6 +214,11 @@ def _vision(mode: str):
             v = TapeVision(TapeLayout.load(CAM_DIR / "tape_layout.json"), hand_model=str(HAND_MODEL))
             v.blob_corners = False      # a real room has lots of white: only the 4 tape crosses make the table
             v.use_colours = False       # automatic mode (empty table + plan); manual colours via ?colours
+            if EMPTY_FILE.exists():     # the empty-table photo survives a server restart
+                try:
+                    v.empty = np.load(EMPTY_FILE)
+                except Exception:
+                    v.empty = None
             _VISION[mode] = v
         else:
             _VISION[mode] = TableVision(Layout.load(CAM_DIR / "layout.json"), hand_model=str(HAND_MODEL))
@@ -225,8 +241,11 @@ async def camera_frame(request: Request, mode: str = "tape", colours: bool = Fal
         _CAM["frame"], _CAM["mode"] = frame, mode
         out = None
         hint = None
-        if vf.calibrated and mode == "tape" and v.empty is None and not colours:
+        auto = mode == "tape" and not colours
+        if vf.calibrated and auto and v.empty is None:
             hint = "Table found. Clear the table and press 2. Table is empty"
+        elif vf.calibrated and auto and not STATE.get("learned"):
+            hint = _learn_step(v, vf)
         elif vf.calibrated:
             out = run_check(STATE["plan"], vf.scene, log=False)
             key = (out["decision"], out["headline"])
@@ -234,7 +253,7 @@ async def camera_frame(request: Request, mode: str = "tape", colours: bool = Fal
                 out = run_check(STATE["plan"], vf.scene, log=True)
                 _CAM["key"] = key
             _publish_camera(vf.scene, out)
-        img = draw(frame.copy(), vf, out, STATE["plan"])
+        img = draw(frame.copy(), vf, out, STATE["plan"] if (STATE.get("learned") or not auto) else None)
         for k, (tx, ty) in enumerate(_CAM.get("taps") or []):          # corners found/tapped so far
             cv2.circle(img, (int(tx), int(ty)), 22, (0, 230, 255), 3)
             cv2.putText(img, str(k + 1), (int(tx) + 24, int(ty) - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
@@ -258,6 +277,52 @@ class Teach(BaseModel):
     name: str          # corner | part | tray | box
     x: int             # pixel in the last frame
     y: int
+
+
+LEARN_S = 2.0          # things must lie still this long (and no hand over the table) to become the plan
+
+
+def _learn_step(v, vf) -> str:
+    """No plan yet: the first stable arrangement on the table IS the plan. Smallest thing = part (it is
+    picked up), largest = tray (it is placed into); anything else stays an obstacle."""
+    things, now = v.last_things, time.time()
+    if vf.scene.hands:
+        _CAM["stable_since"] = None
+        return "Hand over the table - waiting until it is gone to learn the start positions"
+    if len(things) < 2:
+        _CAM["stable_since"], _CAM["learn_prev"] = None, None
+        return f"Put the part and the tray on the table (seen: {len(things)})"
+    prev = _CAM.get("learn_prev")
+    still = prev is not None and len(prev) == len(things) and all(
+        min(math.dist(t[:2], p[:2]) for p in prev) < 15 for t in things)
+    _CAM["learn_prev"] = things
+    if not still or not _CAM.get("stable_since"):
+        _CAM["stable_since"] = now
+    left = LEARN_S - (now - _CAM["stable_since"])
+    if left > 0:
+        return f"Learning the start positions - keep still {left:.1f} s"
+    by_size = sorted(things, key=lambda t: t[4])
+    found = {"part": by_size[0], "tray": by_size[-1]}
+    plan = STATE["plan"]
+    deltas = {n: XY(x=found[n][0] - plan.objects[n].x, y=found[n][1] - plan.objects[n].y)
+              for n in plan.objects if n in found}
+    STATE["plan"], _ = correct_plan(plan, deltas)
+    STATE["learned"] = True
+    v.tracks = {k: t for k, t in v.tracks.items() if k[0] == "hand"}
+    _CAM["key"], _CAM["stable_since"], _CAM["learn_prev"] = None, None, None
+    part, tray = found["part"], found["tray"]
+    _append_log_note(f"start positions learned: part ({part[0]:.0f}, {part[1]:.0f}), "
+                     f"tray ({tray[0]:.0f}, {tray[1]:.0f}) mm - this is the plan now")
+    return "Start positions learned - this is the plan now"
+
+
+@app.post("/api/plan/relearn")
+def plan_relearn():
+    """Forget the learned start positions; the next still arrangement on the table becomes the plan."""
+    with _cam_lock:
+        STATE["learned"] = False
+        _CAM["stable_since"], _CAM["learn_prev"], _CAM["key"] = None, None, None
+    return {"ok": True}
 
 
 @app.post("/api/camera/teach")
@@ -320,14 +385,58 @@ def camera_empty():
         if v.H is None:
             raise HTTPException(400, "find the table corners first")
         v.set_empty(_CAM["frame"])
+        np.save(EMPTY_FILE, v.empty)
+        STATE["learned"] = False
         _CAM["key"] = None
     return {"ok": True}
+
+
+@app.post("/api/plan/from_camera")
+def plan_from_camera():
+    """'Teach by showing': whatever lies on the table now becomes the plan. The things are given the plan's
+    object names by nearness (closest pairs first); every pick/place point taught on an object moves with it.
+    Refused if a new point would be outside the robot's reach."""
+    cam = STATE.get("camera")
+    if not cam or (datetime.now() - datetime.fromisoformat(cam["time"])).total_seconds() > 3:
+        raise HTTPException(400, "no fresh camera picture - is the phone running and the table found?")
+    sc = cam["scene"]
+    things = [(n, o["x"], o["y"]) for n, o in sc.get("objects", {}).items()] + \
+             [(o["id"], o["x"], o["y"]) for o in sc.get("obstacles", [])]
+    plan = STATE["plan"]
+    if len(things) < len(plan.objects):
+        raise HTTPException(400, f"put {len(plan.objects)} things on the table ({', '.join(plan.objects)}); "
+                                 f"the camera sees {len(things)}")
+    pairs = sorted((math.dist((x, y), (o.x, o.y)), name, i)
+                   for name, o in plan.objects.items() for i, (_, x, y) in enumerate(things))
+    chosen, used = {}, set()
+    for _, name, i in pairs:
+        if name not in chosen and i not in used:
+            chosen[name], _ = i, used.add(i)
+    deltas = {n: XY(x=things[i][1] - plan.objects[n].x, y=things[i][2] - plan.objects[n].y) for n, i in chosen.items()}
+    new, _ = correct_plan(plan, deltas)
+    bad = [c for c in check_reach(new, DEFAULT, set(deltas)) if c.status == "STOP"]
+    if bad:
+        raise HTTPException(400, "not reachable: " + bad[0].reason)
+    STATE["plan"] = new
+    with _cam_lock:                                  # re-match from scratch against the new plan
+        v = _VISION.get("tape")
+        if v is not None:
+            v.tracks = {k: t for k, t in v.tracks.items() if k[0] == "hand"}
+        _CAM["key"] = None
+    return {"plan": new, "assigned": {n: things[i][0] for n, i in chosen.items()}}
+
+
+@app.post("/api/plan/reset_default")
+def plan_reset_default():
+    STATE["plan"] = default_plan()
+    return STATE["plan"]
 
 
 @app.delete("/api/camera/empty")
 def camera_empty_clear():
     with _cam_lock:
         _vision("tape").clear_empty()
+        EMPTY_FILE.unlink(missing_ok=True)
     return {"ok": True}
 
 

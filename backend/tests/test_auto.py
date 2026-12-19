@@ -89,3 +89,62 @@ def test_handheld_camera_auto_mode():
         sc = vf.scene
         assert set(sc.objects) == {"part", "tray"} and sc.obstacles == [], (k, sc)
         assert math.dist((sc.objects["part"].x, sc.objects["part"].y), (400, 200)) < 6
+
+
+def test_plan_from_camera_endpoint():
+    """Things put anywhere -> 'use the table as the plan' -> the plan moves to them -> GO; then moving one -> FIX."""
+    from datetime import datetime
+    from fastapi.testclient import TestClient
+    import app as server
+    from reality_check.models import Scene
+    cl = TestClient(server.app)
+    saved = server.STATE["plan"]
+    try:
+        server.STATE["plan"] = default_plan()
+        scene = {"objects": {}, "obstacles": [{"id": "thing9", "x": 262, "y": 152, "w": 60, "h": 60},
+                                              {"id": "thing7", "x": 781, "y": 215, "w": 120, "h": 90}],
+                 "hands": [], "source": "camera"}
+        server.STATE["camera"] = {"time": datetime.now().isoformat(), "scene": scene, "result": {}}
+        r = cl.post("/api/plan/from_camera")
+        assert r.status_code == 200, r.text
+        assert r.json()["assigned"] == {"part": "thing9", "tray": "thing7"}
+        p = server.STATE["plan"]
+        assert (p.objects["part"].x, p.objects["part"].y) == (262, 152)
+        pick = [s for s in p.steps if s.action == "pick"][0]
+        assert (pick.x, pick.y) == (262, 152)
+        sc = Scene(objects={"part": {"x": 262, "y": 152}, "tray": {"x": 781, "y": 215}})
+        assert check_plan(p, sc).decision == "GO"
+        sc.objects["tray"].x += 40
+        assert check_plan(p, sc).decision == "FIX"
+        server.STATE["camera"]["scene"]["obstacles"] = scene["obstacles"][:1]
+        assert cl.post("/api/plan/from_camera").status_code == 400       # only one thing on the table
+    finally:
+        server.STATE["plan"] = saved
+
+
+def test_start_positions_become_the_plan():
+    """No plan positions to aim at: the first still arrangement on the table is learned as the plan
+    (smallest thing = part, largest = tray); then moving the part 40 mm -> FIX."""
+    from types import SimpleNamespace
+    import app as server
+    from reality_check.models import Scene
+    saved = server.STATE["plan"], server.STATE.get("learned")
+    try:
+        server.STATE["plan"], server.STATE["learned"] = default_plan(), False
+        v = SimpleNamespace(last_things=[(262, 152, 60, 60, 3600), (781, 215, 150, 110, 16500)], tracks={})
+        vf = SimpleNamespace(scene=Scene())
+        server._CAM.update(stable_since=None, learn_prev=None)
+        assert "keep still" in server._learn_step(v, vf)
+        server._CAM["stable_since"] -= 3                     # 3 s later, nothing moved
+        assert "learned" in server._learn_step(v, vf)
+        p = server.STATE["plan"]
+        assert server.STATE["learned"]
+        assert (p.objects["part"].x, p.objects["part"].y) == (262, 152)
+        assert (p.objects["tray"].x, p.objects["tray"].y) == (781, 215)
+        sc = Scene(objects={"part": {"x": 302, "y": 152}, "tray": {"x": 781, "y": 215}})
+        assert check_plan(p, sc).decision == "FIX"
+        hand = SimpleNamespace(scene=Scene(hands=[{"x": 500, "y": 300}]))
+        server.STATE["learned"] = False
+        assert "Hand" in server._learn_step(v, hand)          # never learns while a hand is over the table
+    finally:
+        server.STATE["plan"], server.STATE["learned"] = saved

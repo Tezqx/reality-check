@@ -63,6 +63,7 @@
   <div class="card setup">
     <button id="cornersBtn">1. Find table corners</button>
     <button id="emptyBtn">2. Table is empty</button>
+    <button id="planBtn" title="forget the start positions; the next still arrangement becomes the plan">Learn start positions again</button>
     <button id="resetBtn" title="forget the empty-table photo">Reset</button>
     <span class="msg" id="setupMsg">&hellip;</span>
   </div>
@@ -135,6 +136,10 @@ $("emptyBtn").onclick = async () => {
   const [ok, j] = await post("/api/camera/empty");
   say(ok ? "Empty table remembered - now put the things on the table" : (j.detail || "failed"));
 };
+$("planBtn").onclick = async () => {
+  const [ok, j] = await post("/api/plan/relearn");
+  say(ok ? "Put things where they should start and keep still 2 s" : (j.detail || "failed"));
+};
 $("resetBtn").onclick = async () => { await post("/api/camera/empty", "DELETE"); say("Empty-table photo forgotten"); };
 async function tick() {
   if (busy) return; busy = true;
@@ -146,10 +151,11 @@ async function tick() {
     $("cornersBtn").classList.toggle("done", !!st.calibrated);
     $("emptyBtn").classList.toggle("done", !!st.auto);
     $("emptyBtn").disabled = !st.calibrated;
+    $("planBtn").disabled = !st.auto;
     if (!flash) $("setupMsg").textContent = !camOk ? "No camera: start the phone page (Live camera)"
       : !st.calibrated ? "Camera: " + (st.camera_says || "looking for the table")
       : !st.auto ? "Table found. Clear the table, then press 2"
-      : "AUTO: put things on the table - part on \"plan: part\", tray on \"plan: tray\"";
+      : "Camera: " + (st.camera_says || "");
     showImg($("cam"), $("camEmpty"), "/api/camera/overlay.jpg", st.camera_age_s != null);
     showImg($("sim"), $("simEmpty"), "/api/sim/frame.jpg", simOk);
 
@@ -171,7 +177,7 @@ async function loadLog() {
   $("log").innerHTML = rows.map((e) => {
     const r = e.result || e;
     const t = (e.time || "").split("T")[1] || "";
-    const col = { GO: "var(--go)", FIX: "var(--fix)", STOP: "var(--stop)" }[r.decision] || "";
+    const col = { GO: "var(--go)", FIX: "var(--fix)", STOP: "var(--stop)", PLAN: "#6aa9ff" }[r.decision] || "";
     return `<tr><td class="t">${esc(t.slice(0, 8))}</td><td class="d" style="color:${col}">${esc(r.decision)}</td><td>${esc(r.headline)}</td></tr>`;
   }).join("");
 }
