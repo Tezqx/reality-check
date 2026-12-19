@@ -285,9 +285,9 @@ LEARN_S = 2.0          # things must lie still this long (and no hand over the t
 
 
 def _plan_follows(vf):
-    """The plan follows the things. A small move (up to the FIX limit) stays a FIX: the robot corrects its
-    path by itself, which is the point of the check. A bigger move is a STOP while it happens; once the
-    thing has lain still for LEARN_S with no hand over the table, its new place becomes the plan (logged)."""
+    """The plan follows the things. While a thing is being moved the check says FIX (small move: the robot
+    corrects its path) or STOP (big move); once it has lain still for LEARN_S with no hand over the table,
+    its new place becomes the plan (logged) and the check is GO again."""
     plan, now = STATE["plan"], time.time()
     rest = _CAM.setdefault("rest", {})
     moved = {}
@@ -300,7 +300,7 @@ def _plan_follows(vf):
         if p is None or vf.scene.hands or now - r[2] < LEARN_S:
             continue
         off = math.dist((o.x, o.y), (p.x, p.y))
-        if off > DEFAULT.fix_mm:
+        if off > DEFAULT.go_mm:                     # any real move: the marks go with the thing
             moved[name] = (XY(x=o.x - p.x, y=o.y - p.y), off)
     if moved:
         STATE["plan"], _ = correct_plan(plan, {n: d for n, (d, _) in moved.items()})

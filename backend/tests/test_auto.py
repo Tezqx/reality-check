@@ -175,7 +175,7 @@ def test_part_and_tray_are_followed_when_moved():
 
 def test_plan_follows_a_thing_that_came_to_rest():
     """Moved 250 mm and left there: STOP while it is fresh, new plan after 2 s at rest (logged); a 40 mm move
-    stays a FIX (the robot adapts, the plan is not rewritten)."""
+    at rest follows as well; a 3 mm wobble does not."""
     from types import SimpleNamespace
     import app as server
     from reality_check.models import Scene
@@ -194,6 +194,10 @@ def test_plan_follows_a_thing_that_came_to_rest():
         vf2 = SimpleNamespace(scene=Scene(objects={"part": {"x": 440, "y": 200}, "tray": {"x": 950, "y": 150}}))
         server._CAM["rest"] = {"part": (440, 200, 0.0), "tray": (950, 150, 0.0)}
         server._plan_follows(vf2)
-        assert server.STATE["plan"].objects["part"].x == 400             # 40 mm: stays a FIX
+        assert server.STATE["plan"].objects["part"].x == 440             # 40 mm at rest: follows too
+        server._CAM["rest"] = {"part": (443, 200, 0.0), "tray": (950, 150, 0.0)}
+        vf3 = SimpleNamespace(scene=Scene(objects={"part": {"x": 443, "y": 200}, "tray": {"x": 950, "y": 150}}))
+        server._plan_follows(vf3)
+        assert server.STATE["plan"].objects["part"].x == 440             # 3 mm: inside GO, plan unchanged
     finally:
         server.STATE["plan"], server.STATE["learned"] = saved
